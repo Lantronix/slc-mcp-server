@@ -459,22 +459,23 @@ def test_restart_px_client_rechecks_before_enabling(monkeypatch, fake_time):
     def fake_sleep(seconds):
         fake_time.advance(seconds)
 
-    # The client reports stopped after 70 s, 10 s after the window closed.
-    status = iter(["running"] * 13 + ["not running"])
+    # The probe reads running; the client reports stopped after 70 s, 10 s after the
+    # window closed.
+    status = iter(["running"] * 14 + ["not running"])
 
-    def post(device_id, path, body=None):
-        sent.append(body["commands"])
-        if body["commands"] == "show px status":
+    def batch(device_id, commands):
+        sent.append("\n".join(commands))
+        if commands == ["show px status"]:
             return {"ok": True, "data": {"message": [f"Status of Client: {next(status)}"]}}
         return {"ok": True, "data": {}}
 
-    with patch.object(server, "_call_post", side_effect=post), patch.object(server.time, "sleep", side_effect=fake_sleep):
+    with patch.object(server, "_batch", side_effect=batch), patch.object(server, "_sleep", side_effect=fake_sleep):
         result = server.restart_px_client("d1", confirm=True, timeout_seconds=120)
 
     assert result["ok"] is False
     assert "read-only" in result["error"]
     assert "stopped but not started again" in result["error"]
-    assert sent[0] == "set px client disable"
+    assert sent[:2] == ["show px status", "set px client disable"]
     assert "set px client enable" not in sent
 
 
@@ -482,16 +483,17 @@ def test_restart_px_client_enables_inside_the_window(monkeypatch, fake_time):
     monkeypatch.setenv("SLC_CLI_WRITE_ENABLED", "true")
     sent: list[str] = []
 
-    def post(device_id, path, body=None):
-        sent.append(body["commands"])
-        if body["commands"] == "show px status":
+    def batch(device_id, commands):
+        sent.append("\n".join(commands))
+        if commands == ["show px status"]:
             return {"ok": True, "data": {"message": ["Status of Client: not running"]}}
         return {"ok": True, "data": {}}
 
-    with patch.object(server, "_call_post", side_effect=post), patch.object(server.time, "sleep"):
+    with patch.object(server, "_batch", side_effect=batch), patch.object(server, "_sleep"):
         result = server.restart_px_client("d1", confirm=True)
     assert result["ok"] is True
-    assert sent == ["set px client disable", "show px status", "set px client enable"]
+    assert result["stop_confirmed"] is True
+    assert sent == ["show px status", "set px client disable", "show px status", "set px client enable"]
 
 
 def test_timer_closes_the_write_window_in_real_time(monkeypatch, fresh_visibility):

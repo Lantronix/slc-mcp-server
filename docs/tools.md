@@ -27,8 +27,8 @@ All tools return `{"ok": true, "data": {...}}` on success or `{"ok": false, "err
 |------|-------------|--------------|
 | `get_system_status` | Get system health and status. | `GET /system/status` |
 | `get_system_version` | Get firmware and software versions. | `GET /system/version` |
-| `get_system_identity` | Get hostname, description, contact, location. | `GET /system/identity` |
-| `update_system_identity` | Update hostname or description. Requires `confirm=True`. | `POST /system/identity` |
+| `get_system_identity` | Get hostname, device ID, serial number, site tag and rack location. | `GET /system/identity` |
+| `update_system_identity` | Update hostname, site tag or rack location (rack row, cluster, rack: 1-999). Reads the current identity and sends it back with the changes, since the device takes the whole identity in one write. Requires `confirm=True`. | `GET` then `POST /system/identity` |
 | `reboot_device` | Reboot the device. Requires `confirm=True`. Returns 400 if a firmware update is in progress. | `POST /system/reboot` |
 | `get_ztp_status` | Get Zero Touch Provisioning status. | `GET /system/ztp` |
 
@@ -63,7 +63,7 @@ All tools return `{"ok": true, "data": {...}}` on success or `{"ok": false, "err
 | `check_firmware_updates` | Check for available firmware updates. | `GET /firmware/check` |
 | `get_firmware_bootbank` | Get active boot bank (1 or 2). | `GET /firmware/bootbank` |
 | `set_firmware_bootbank` | Set boot bank for next reboot. Requires `confirm=True`. | `PUT /firmware/bootbank` |
-| `firmware_update` | Trigger a firmware update. Requires `confirm=True`. Monitor with `get_firmware_update_status`. | `POST /firmware/update` |
+| `firmware_update` | Update firmware from a URL the device downloads (`file_url`), with the 32-character checksum published with the file (`key`). Optional `preserveconfig` (default true), `reboot_after_update` (default false), `description`. The device refuses with code `NOT_ALLOWED` while its TPM is degraded or managed devices have critical work in progress or scheduled soon. Requires `confirm=True`. Monitor with `get_firmware_update_status`. | `POST /firmware/update` (JSON body) |
 | `get_firmware_log` | Get log from the most recent firmware update. | `GET /firmware/log` |
 
 ## Config Management
@@ -72,7 +72,7 @@ All tools return `{"ok": true, "data": {...}}` on success or `{"ok": false, "err
 |------|-------------|--------------|
 | `save_config` | Save running config to non-volatile storage. Requires `confirm=True`. | `POST /config/save` |
 | `export_config_commands` | Export config as a list of replayable CLI commands. Useful for backup and drift detection. | `GET /config/commands` |
-| `apply_config_commands` | Apply a list of CLI commands synchronously. Returns command output. Requires `confirm=True`. Commands pass through CLI policy before sending, read-only by default (`SLC_CLI_WRITE_ENABLED=false`). | `POST /config/batch` |
+| `apply_config_commands` | Apply a list of CLI configuration commands in one batch, synchronously. `data.message` holds one entry per command. Requires `confirm=True`. Commands pass through CLI policy before sending; write commands need `SLC_CLI_WRITE_ENABLED=true`. Current SLC firmware runs only `set` commands and the `admin banner`, `admin events`, `admin ftp`, `admin site`, `admin system`, `admin web` and `connect global` commands in a batch, and rejects the whole batch (code `INVALID_COMMAND`, nothing runs) if any line falls outside that list. Earlier firmware also ran other commands, `show` included. A rejected batch returns the lines outside the list in `unsupported_commands`. | `POST /config/batch` |
 | `restore_config_baseline` | Restore the saved baseline config. Requires `confirm=True`. Returns 404 if no baseline exists. | `POST /config/baseline` |
 | `export_config_for_edit` | Export raw config blob for editing. | `POST /config/edit` |
 | `factory_reset` | Reset to factory defaults. Pass `confirm='FACTORY RESET'` (exact string). Irreversible. | `POST /config/factory_reset` |
@@ -90,10 +90,10 @@ These tools manage the Percepxion cloud client running on the SLC device. They r
 
 | Tool | Description | API endpoint |
 |------|-------------|--------------|
-| `get_px_status` | Get Percepxion client status: enable state, connection, server URL, heartbeat. Always permitted. | `POST /config/batch` (`show px status`) |
+| `get_px_status` | Get Percepxion client status: enable state, connection, server URL, heartbeat. Always permitted. Current SLC firmware doesn't run `show` through the API; there it returns an `INVALID_COMMAND` error that points to the device CLI or Percepxion. | `POST /config/batch` (`show px status`) |
 | `start_px_client` | Enable the Percepxion client. Client registers with cloud in ~30s. Requires `confirm=True`. | `POST /config/batch` (`set px client enable`) |
 | `stop_px_client` | Disable the Percepxion client. Shutdown takes 60-120s. Requires `confirm=True`. | `POST /config/batch` (`set px client disable`) |
-| `restart_px_client` | Disable, poll until stopped (default 120s timeout), then enable. Requires `confirm=True`. | `POST /config/batch` |
+| `restart_px_client` | Disable, wait for the client to stop, then enable. Polls `show px status` every 5s where the firmware runs it (default 120s timeout); otherwise waits `timeout_seconds` and returns `stop_confirmed: false`. Once disable is sent, enable is always sent, also after a failed poll or a timeout. Requires `confirm=True`. | `POST /config/batch` |
 
 ## Destructive Operation Safety
 

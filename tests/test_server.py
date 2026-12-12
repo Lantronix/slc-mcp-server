@@ -1,3 +1,4 @@
+import json
 from unittest.mock import patch, MagicMock
 import slc_mcp.server as server
 
@@ -160,10 +161,10 @@ def test_apply_config_commands_requires_confirm():
 
 def test_apply_config_commands_passes_commands_list():
     cmds = ["show hostname", "show system status"]
-    with patch.object(server, "_call_post", return_value={"ok": True, "data": {"status": "ok"}}) as mock_post:
+    with patch.object(server, "_batch", return_value={"ok": True, "data": {"status": "ok"}}) as mock_batch:
         result = server.apply_config_commands("device-1", cmds, confirm=True)
     assert result["ok"] is True
-    mock_post.assert_called_once_with("device-1", "/config/batch", {"commands": "show hostname\nshow system status"})
+    mock_batch.assert_called_once_with("device-1", cmds)
 
 
 def test_apply_config_commands_write_blocked_by_default():
@@ -175,16 +176,16 @@ def test_apply_config_commands_write_blocked_by_default():
 def test_apply_config_commands_write_allowed_when_enabled():
     cmds = ["set hostname foo"]
     with patch.dict("os.environ", {"SLC_CLI_WRITE_ENABLED": "true"}):
-        with patch.object(server, "_call_post", return_value={"ok": True, "data": {}}) as mock_post:
+        with patch.object(server, "_batch", return_value={"ok": True, "data": {}}) as mock_batch:
             result = server.apply_config_commands("device-1", cmds, confirm=True)
     assert result["ok"] is True
-    mock_post.assert_called_once_with("device-1", "/config/batch", {"commands": "set hostname foo"})
+    mock_batch.assert_called_once_with("device-1", cmds)
 
 
 def test_apply_config_commands_audit_redacts_sensitive_command(caplog):
     cmds = ["set password letmein123"]
     with patch.dict("os.environ", {"SLC_CLI_WRITE_ENABLED": "true"}):
-        with patch.object(server, "_call_post", return_value={"ok": True, "data": {}}):
+        with patch.object(server, "_batch", return_value={"ok": True, "data": {}}):
             with caplog.at_level("INFO", logger="slc_mcp.server"):
                 server.apply_config_commands("device-1", cmds, confirm=True)
     assert "[REDACTED]" in caplog.text
@@ -309,3 +310,206 @@ def test_update_sysadmin_user_excludes_none_fields():
     args = mock_patch.call_args[0]
     assert "allow_dialback" not in args[2]
     assert args[2] == {"password": "pw"}
+
+
+# ---------------------------------------------------------------------------
+# Batch allowlist, Percepxion client status and restart
+# ---------------------------------------------------------------------------
+
+_REJECTED = {
+    "ok": False,
+    "error": "Unsupported command (only configuration commands are allowed): show px status",
+    "status_code": 400,
+    "code": "INVALID_COMMAND",
+}
+
+
+def test_batch_unsupported_lines():
+    cmds = ["set ntp server 10.0.0.1", "show px status", "admin banner login x", "diag ping 1.1.1.1", "  ", "connect global x"]
+    assert server.batch_unsupported_lines(cmds) == ["show px status", "diag ping 1.1.1.1"]
+
+
+def test_get_px_status_returns_output_where_show_runs():
+    ok = {"ok": True, "data": {"message": ["Status of Client: running"]}}
+    with patch.object(server, "_batch", return_value=ok) as mock_batch:
+        assert server.get_px_status("d1") == ok
+    mock_batch.assert_called_once_with("d1", ["show px status"])
+
+
+def test_get_px_status_clear_error_where_show_is_rejected():
+    with patch.object(server, "_batch", return_value=dict(_REJECTED)):
+        result = server.get_px_status("d1")
+    assert result["ok"] is False
+    assert result["code"] == "INVALID_COMMAND"
+    assert "show px status" in result["error"]
+    assert "Percepxion" in result["error"]
+
+
+def test_apply_config_commands_rejected_batch_lists_unsupported_lines():
+    cmds = ["show px status", "set ntp server 10.0.0.1"]
+    with patch.dict("os.environ", {"SLC_CLI_WRITE_ENABLED": "true"}):
+        with patch.object(server, "_batch", return_value=dict(_REJECTED)):
+            result = server.apply_config_commands("d1", cmds, confirm=True)
+    assert result["ok"] is False
+    assert result["unsupported_commands"] == ["show px status"]
+    assert "no command ran" in result["error"]
+
+
+def _restart(monkeypatch, batch):
+    monkeypatch.setenv("SLC_CLI_WRITE_ENABLED", "true")
+    slept: list[int] = []
+    with patch.object(server, "_batch", side_effect=batch), patch.object(server, "_sleep", side_effect=slept.append):
+        result = server.restart_px_client("d1", confirm=True, timeout_seconds=90)
+    return result, slept
+
+
+def test_restart_px_client_without_status_waits_then_enables(monkeypatch):
+    sent: list[str] = []
+
+    def batch(device_id, commands):
+        sent.append(commands[0])
+        if commands == ["show px status"]:
+            return dict(_REJECTED)
+        return {"ok": True, "data": {"status": 200, "code": "SUCCESS", "message": [""]}}
+
+    result, slept = _restart(monkeypatch, batch)
+    assert sent == ["show px status", "set px client disable", "set px client enable"]
+    assert slept == [90]
+    assert result["ok"] is True
+    assert result["stop_confirmed"] is False
+    assert "waited 90s" in result["note"]
+
+
+def test_restart_px_client_probe_failure_touches_nothing(monkeypatch):
+    sent: list[str] = []
+
+    def batch(device_id, commands):
+        sent.append(commands[0])
+        return {"ok": False, "error": "Connection timed out to x"}
+
+    result, _ = _restart(monkeypatch, batch)
+    assert sent == ["show px status"]
+    assert result["ok"] is False
+
+
+def test_restart_px_client_enables_after_a_failed_poll(monkeypatch):
+    sent: list[str] = []
+    polls = iter([{"ok": True, "data": {"message": ["Status of Client: running"]}},
+                  {"ok": False, "error": "Connection timed out to x"}])
+
+    def batch(device_id, commands):
+        sent.append(commands[0])
+        if commands == ["show px status"]:
+            return next(polls)
+        return {"ok": True, "data": {}}
+
+    result, _ = _restart(monkeypatch, batch)
+    assert sent == ["show px status", "set px client disable", "show px status", "set px client enable"]
+    assert result["ok"] is False
+    assert "status poll failed" in result["error"]
+    assert "sent enable anyway" in result["error"]
+
+
+def test_restart_px_client_enables_after_the_timeout(monkeypatch):
+    sent: list[str] = []
+
+    def batch(device_id, commands):
+        sent.append(commands[0])
+        if commands == ["show px status"]:
+            return {"ok": True, "data": {"message": ["Status of Client: running"]}}
+        return {"ok": True, "data": {}}
+
+    result, slept = _restart(monkeypatch, batch)
+    assert sent[-1] == "set px client enable"
+    assert sum(slept) == 90
+    assert result["ok"] is False
+    assert "within 90s" in result["error"]
+
+
+def test_restart_px_client_reports_failed_enable(monkeypatch):
+    def batch(device_id, commands):
+        if commands == ["show px status"]:
+            return {"ok": True, "data": {"message": ["Status of Client: not running"]}}
+        if commands == ["set px client enable"]:
+            return {"ok": False, "error": "boom"}
+        return {"ok": True, "data": {}}
+
+    result, _ = _restart(monkeypatch, batch)
+    assert result["ok"] is False
+    assert "starting it again failed" in result["error"]
+
+
+# ---------------------------------------------------------------------------
+# System identity and firmware update
+# ---------------------------------------------------------------------------
+
+_IDENTITY = {"ok": True, "data": {
+    "hostname": "slc1", "device_id": "X" * 32, "serial_number": "0080A38CFF98",
+    "site_tag": "", "rack_row": "1", "rack_cluster": "2", "rack": "3",
+}}
+
+
+def test_update_system_identity_sends_the_whole_identity():
+    with patch.object(server, "_call_get", return_value=_IDENTITY), \
+            patch.object(server, "_call_post", return_value={"ok": True, "data": {}}) as mock_post:
+        result = server.update_system_identity("d1", site_tag="NY Data Center", rack=7, confirm=True)
+    assert result["ok"] is True
+    mock_post.assert_called_once_with("d1", "/system/identity", {
+        "hostname": "slc1", "site_tag": "NY Data Center", "rack_row": 1, "rack_cluster": 2, "rack": 7,
+    })
+
+
+def test_update_system_identity_needs_a_field():
+    with patch.object(server, "_call_get") as mock_get:
+        result = server.update_system_identity("d1", confirm=True)
+    assert result["ok"] is False
+    mock_get.assert_not_called()
+
+
+def test_update_system_identity_read_failure_stops():
+    with patch.object(server, "_call_get", return_value={"ok": False, "error": "x"}), \
+            patch.object(server, "_call_post") as mock_post:
+        result = server.update_system_identity("d1", hostname="a", confirm=True)
+    assert result["ok"] is False
+    mock_post.assert_not_called()
+
+
+_URL = "https://files.example.com/slc9update-9.7.0.2R1.tgz"
+_KEY = "ab" * 16
+
+
+def test_firmware_update_requires_confirm():
+    result = server.firmware_update("d1", file_url=_URL, key=_KEY)
+    assert result["ok"] is False
+    assert "confirm=True" in result["error"]
+
+
+def test_firmware_update_validates_url_and_key():
+    with patch.object(server, "_call_post") as call:
+        assert "file_url" in server.firmware_update("d1", file_url="ftp://x/y.tgz", key=_KEY, confirm=True)["error"]
+        assert "key" in server.firmware_update("d1", file_url=_URL, key="short", confirm=True)["error"]
+    call.assert_not_called()
+
+
+def test_firmware_update_sends_parameters_and_audits(caplog):
+    with patch.object(server, "_call_post", return_value={"ok": True, "data": {}}) as call:
+        with caplog.at_level("INFO", logger="slc_mcp.server"):
+            server.firmware_update("d1", file_url=_URL, key=_KEY, preserveconfig=False, confirm=True)
+    call.assert_called_once_with("d1", "/firmware/update", {
+        "description": "", "key": _KEY, "file_url": _URL,
+        "reboot_after_update": False, "preserveconfig": False,
+    })
+    audit = [r.message for r in caplog.records if "AUDIT tool=firmware_update" in r.message]
+    assert audit and "slc9update-9.7.0.2R1.tgz" in audit[0]
+    assert _KEY not in audit[0]
+
+
+def test_firmware_update_audit_drops_url_secrets(caplog):
+    url = "https://user:pw@files.example.com/fw/slc9update-9.7.0.2R1.tgz?sig=SECRETSIG#frag"
+    with patch.object(server, "_call_post", return_value={"ok": True, "data": {}}):
+        with caplog.at_level("INFO", logger="slc_mcp.server"):
+            server.firmware_update("d1", file_url=url, key=_KEY, confirm=True)
+    audit = " ".join(r.message for r in caplog.records if "AUDIT tool=firmware_update" in r.message)
+    assert "file=slc9update-9.7.0.2R1.tgz" in audit
+    for secret in ("SECRETSIG", "pw", "user", "frag"):
+        assert secret not in audit

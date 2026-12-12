@@ -1,3 +1,4 @@
+import json
 import os
 import contextlib
 import pytest
@@ -171,8 +172,20 @@ def test_set_firmware_bootbank_with_confirm(fake_slc):
 
 def test_firmware_update_with_confirm(fake_slc):
     with _fake_device_ctx(fake_slc):
-        result = server.firmware_update("testdev", confirm=True)
+        result = server.firmware_update(
+            "testdev",
+            file_url="https://files.example.com/slc9update-9.7.0.2R1.tgz",
+            key="ab" * 16,
+            confirm=True,
+        )
     assert result["ok"] is True
+    request = fake_slc.log[-1][0]
+    assert request.mimetype == "application/json"
+    data = request.get_json()
+    assert data["file_url"].endswith("slc9update-9.7.0.2R1.tgz")
+    assert data["key"] == "ab" * 16
+    assert data["preserveconfig"] is True
+    assert data["reboot_after_update"] is False
 
 
 def test_get_firmware_log(fake_slc):

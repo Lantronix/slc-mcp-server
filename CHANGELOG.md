@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Requests that hung until the timeout.** On some SLC firmware the API routes that read a request body (`/config/batch`, `/system/identity`, `/network/interfaces`) receive only the first part of a request whose headers and body arrive in separate writes, and never answer. `apply_config_commands`, `get_px_status`, the Percepxion client tools and `update_system_identity` timed out there. POST, PUT and PATCH requests, and the login, now go out in a single write.
+- **Errors reported as success.** The SLC API can answer HTTP 200 with an error in the body (`{"status": 400, "code": ..., "message": [...]}`). Those responses are now errors, with the device's message and its `code`.
+- `get_px_status` on firmware that doesn't run `show` through the API returns an `INVALID_COMMAND` error that says where to read the status instead.
+- `restart_px_client` no longer leaves the Percepxion client disabled. It checks first that the device answers, always sends enable once it has sent disable (also after a failed status poll or a timeout), and on firmware that can't report the client status waits `timeout_seconds` and returns `stop_confirmed: false`.
+- `apply_config_commands`: a batch the device rejects returns the lines outside its allowlist in `unsupported_commands`. The documentation no longer says `show` and `diag` always run: current SLC firmware runs only `set` and a few `admin` and `connect global` commands in a batch.
+- `firmware_update` sent only `preserveconfig`, which the device rejects. It now takes `file_url` and `key` (the 32-character checksum published with the firmware file), plus optional `reboot_after_update` and `description`, and sends them as a JSON body, which the device accepts (the documented multipart form needs a browser `Referer` header).
+- `update_system_identity` sent a `description` field the API doesn't have, and a partial identity, which current firmware rejects. It now takes `hostname`, `site_tag`, `rack_row`, `rack_cluster` and `rack`, reads the current identity and sends it back with the changes. The `description` parameter is gone.
+- A 403 with code `NOT_ALLOWED` (the device deferring a firmware update, reboot or factory reset while its TPM is degraded or managed devices have critical work in progress or scheduled soon) is reported with the device's text instead of as a permissions problem. Login failures include the device's message, such as the session limit.
+- `get_firmware_update_status` and other read tools no longer raise when the device returns invalid JSON (as `/firmware/update_status` can after an update); the text comes back in `data.raw`.
+
+### Changed
+- `/config/batch` requests time out after `SLC_BATCH_TIMEOUT` seconds (default 90) instead of `SLC_REQUEST_TIMEOUT`.
+
 ## [1.5.0] - 2026-11-27
 
 ### Added
