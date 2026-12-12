@@ -6,6 +6,7 @@ import re
 import sys
 import time
 import weakref
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 from fastmcp import FastMCP
@@ -238,6 +239,56 @@ def _call_put(device_id: str, path: str, body: dict | None = None) -> dict:
     return result
 
 
+def _call_client(device_id: str, fn, *args) -> dict:
+    """Run a client function with the device's session; drop the session on a 401."""
+    try:
+        session = _sessions.get_or_create(device_id)
+    except CredentialError as exc:
+        return client._err(str(exc))
+    result = fn(session, *args)
+    if not result["ok"] and result.get("status_code") == 401:
+        _sessions.invalidate(device_id)
+    return result
+
+
+# Lines current SLC firmware accepts in /config/batch. Earlier firmware accepted other
+# commands too (show, for example); current firmware rejects the whole batch with
+# code INVALID_COMMAND when any line falls outside this list.
+BATCH_ALLOWED_PATTERNS = (
+    r"^set\s+",
+    r"^admin\s+banner\s+",
+    r"^admin\s+events\s+",
+    r"^admin\s+ftp\s+",
+    r"^admin\s+site\s+",
+    r"^admin\s+system\s+",
+    r"^admin\s+web\s+",
+    r"^connect\s+global\s+",
+)
+
+
+def batch_unsupported_lines(commands: list[str]) -> list[str]:
+    """Lines that firmware enforcing the batch allowlist rejects."""
+    return [
+        c.strip() for c in commands
+        if c.strip() and not any(re.match(p, c.strip(), re.IGNORECASE) for p in BATCH_ALLOWED_PATTERNS)
+    ]
+
+
+def _batch(device_id: str, commands: list[str]) -> dict:
+    return _call_client(device_id, client.post_batch, commands)
+
+
+def _batch_rejected(result: dict) -> bool:
+    return not result["ok"] and result.get("code") == "INVALID_COMMAND"
+
+
+_PX_STATUS_UNAVAILABLE = (
+    "This SLC firmware doesn't run show commands through the API, so the Percepxion "
+    "client status can't be read here. Run 'show px status' on the device CLI, or check "
+    "the device in Percepxion."
+)
+
+
 def _call_delete(device_id: str, path: str) -> dict:
     try:
         session = _sessions.get_or_create(device_id)
@@ -346,21 +397,50 @@ def get_system_identity(device_id: str) -> dict:
     return _call_get(device_id, "/system/identity")
 
 
+IDENTITY_FIELDS = ("hostname", "site_tag", "rack_row", "rack_cluster", "rack")
+
+
 @write_tool
 def update_system_identity(
     device_id: str,
     hostname: str | None = None,
-    description: str | None = None,
+    site_tag: str | None = None,
+    rack_row: int | None = None,
+    rack_cluster: int | None = None,
+    rack: int | None = None,
     confirm: bool = False,
 ) -> dict:
-    """Update device hostname or description. Requires confirm=True.
+    """Update the device's hostname, site tag or rack location. Requires confirm=True.
 
-    Pass only the fields you want to change. Both are optional but at least one
-    must be provided to have any effect.
+    Pass only the fields you want to change; at least one is required. The device
+    takes the whole identity in one write, so the tool reads the current values
+    and sends them back with your changes. rack_row, rack_cluster and rack are
+    1-999. device_id and serial_number are read-only.
     """
     if not confirm:
         return {"ok": False, "error": "Set confirm=True to update system identity."}
-    body = {k: v for k, v in {"hostname": hostname, "description": description}.items() if v is not None}
+    changes = {
+        k: v for k, v in {
+            "hostname": hostname, "site_tag": site_tag, "rack_row": rack_row,
+            "rack_cluster": rack_cluster, "rack": rack,
+        }.items() if v is not None
+    }
+    if not changes:
+        return client._err(
+            "Pass at least one of hostname, site_tag, rack_row, rack_cluster or rack."
+        )
+    current = _call_get(device_id, "/system/identity")
+    if not current["ok"]:
+        return current
+    data = current.get("data") or {}
+    body: dict = {}
+    for field in IDENTITY_FIELDS:
+        value = changes.get(field, data.get(field))
+        if field.startswith("rack") and isinstance(value, str) and value.strip().isdigit():
+            value = int(value)
+        if value is not None:
+            body[field] = value
+    _audit("update_system_identity", device_id, fields=sorted(changes))
     return _call_post(device_id, "/system/identity", body)
 
 
@@ -368,8 +448,10 @@ def update_system_identity(
 def reboot_device(device_id: str, confirm: bool = False) -> dict:
     """Reboot the device. Requires confirm=True.
 
-    Returns 400 if a firmware update is in progress. The device will be
-    unreachable for approximately 60-90 seconds while it restarts.
+    Returns 400 if a firmware update is in progress. The device can also refuse
+    with code NOT_ALLOWED while managed devices have critical work in progress or
+    scheduled soon. The device will be unreachable for approximately 60-90 seconds
+    while it restarts.
     """
     if not confirm:
         return {"ok": False, "error": "Set confirm=True to reboot the device."}
@@ -482,17 +564,64 @@ def set_firmware_bootbank(device_id: str, bank: int, confirm: bool = False) -> d
     return _call_put(device_id, "/firmware/bootbank", {"bank": bank})
 
 
-@write_tool
-def firmware_update(device_id: str, preserveconfig: bool = True, confirm: bool = False) -> dict:
-    """Trigger a firmware update. Requires confirm=True.
+_FIRMWARE_KEY = re.compile(r"^[0-9A-Fa-f]{32}$")
 
-    preserveconfig=True (default) carries the running config into the new firmware bank.
-    preserveconfig=False starts from factory defaults after update.
-    Monitor progress with get_firmware_update_status.
+
+def _url_file_name(url: str) -> str:
+    """The file name from a URL's path, for logs: never its host credentials, query or fragment."""
+    path = urlsplit(url).path
+    return path.rsplit("/", 1)[-1] or "(none)"
+
+
+@write_tool
+def firmware_update(
+    device_id: str,
+    file_url: str,
+    key: str,
+    preserveconfig: bool = True,
+    reboot_after_update: bool = False,
+    description: str = "",
+    confirm: bool = False,
+) -> dict:
+    """Update the device firmware from a URL. Requires confirm=True.
+
+    file_url: http(s) URL of the firmware file, for example
+    https://files.example.com/slc9update-x.x.x.xRx.tgz. The device downloads it.
+    key: the 32-character checksum published with the firmware file.
+    preserveconfig=True (default) copies the running configuration into the updated
+    bank; False starts the updated bank from factory defaults.
+    reboot_after_update=False (default) leaves the device on its current firmware
+    until it reboots.
+    description: optional note recorded with the update.
+
+    The device refuses with code NOT_ALLOWED while its TPM is degraded or while
+    managed devices have critical work in progress or scheduled soon.
+    Monitor progress with get_firmware_update_status and get_firmware_log.
     """
     if not confirm:
         return {"ok": False, "error": "Set confirm=True to initiate firmware update."}
-    return _call_post(device_id, "/firmware/update", {"preserveconfig": preserveconfig})
+    if not file_url.lower().startswith(("http://", "https://")):
+        return client._err("file_url must be an http:// or https:// URL.")
+    if not _FIRMWARE_KEY.match(key or ""):
+        return client._err("key must be the 32-character checksum published with the firmware file.")
+    data = {
+        "description": description,
+        "key": key,
+        "file_url": file_url,
+        "reboot_after_update": reboot_after_update,
+        "preserveconfig": preserveconfig,
+    }
+    _audit(
+        "firmware_update",
+        device_id,
+        file=_url_file_name(file_url),
+        preserveconfig=preserveconfig,
+        reboot_after_update=reboot_after_update,
+    )
+    # The API documents multipart/form-data with a JSON "data" field; current firmware
+    # rejects a multipart request without a browser Referer and accepts the same
+    # parameters as a JSON body.
+    return _call_post(device_id, "/firmware/update", data)
 
 
 @read_tool
@@ -528,16 +657,24 @@ def export_config_commands(device_id: str) -> dict:
 
 @write_tool
 def apply_config_commands(device_id: str, commands: list[str], confirm: bool = False) -> dict:
-    """Apply a list of CLI commands to the device and return their output. Requires confirm=True.
+    """Apply a list of CLI configuration commands to the device. Requires confirm=True.
 
-    Commands execute synchronously and return output directly. Use this tool (not
-    Percepxion's send_direct_cli_command) when you need to see command output.
-    Percepxion CLI commands return only job status via its async MQTT system, not CLI output.
+    The commands run in one batch, synchronously. Current SLC firmware accepts only
+    set commands and the admin banner, admin events, admin ftp, admin site, admin
+    system, admin web and connect global commands in a batch, and rejects the whole
+    batch (code INVALID_COMMAND) if any line falls outside that list; nothing runs.
+    Earlier firmware also ran other commands, show included. Commands that prompt
+    for input can't run in a batch.
 
-    Read-only commands (show, diag ping, etc.) are always permitted.
-    Write commands require SLC_CLI_WRITE_ENABLED=true on the server.
+    On success, data.message holds one entry per command with the text it printed
+    (empty for most set commands). A batch can report success while one command
+    printed an error, so read the entries. On a rejected batch the result lists the lines outside the allowlist
+    in unsupported_commands.
 
-    Example: apply_config_commands(device_id, ["show px status"])
+    The server's CLI policy applies first: write commands need
+    SLC_CLI_WRITE_ENABLED=true, and the deny list always applies.
+
+    Example: apply_config_commands(device_id, ["set ntp server 10.0.0.1"])
     """
     if not confirm:
         return {"ok": False, "error": "Set confirm=True to apply configuration commands."}
@@ -551,7 +688,15 @@ def apply_config_commands(device_id: str, commands: list[str], confirm: bool = F
         device_id,
         commands=[_redact_command(c) for c in commands],
     )
-    return _call_post(device_id, "/config/batch", {"commands": "\n".join(commands)})
+    result = _batch(device_id, commands)
+    if _batch_rejected(result):
+        result["unsupported_commands"] = batch_unsupported_lines(commands)
+        result["error"] = (
+            "The device rejected the batch, so no command ran: " + result["error"]
+            + " This firmware accepts only set commands and the admin banner, events, ftp,"
+            " site, system and web and connect global commands in a batch."
+        )
+    return result
 
 
 @write_tool
@@ -638,10 +783,18 @@ def update_sysadmin_user(
 def get_px_status(device_id: str) -> dict:
     """Get Percepxion client status on the device.
 
-    Returns client enable state, connection status, server URL, and last heartbeat.
-    This is always allowed regardless of SLC_CLI_WRITE_ENABLED.
+    Returns client enable state, connection status, server URL, and last heartbeat
+    as 'show px status' output in data.message. This is always allowed regardless of
+    SLC_CLI_WRITE_ENABLED.
+
+    Current SLC firmware doesn't run show commands through the API. There the tool
+    returns an error with code INVALID_COMMAND; read the status on the device CLI
+    or in Percepxion instead.
     """
-    return _call_post(device_id, "/config/batch", {"commands": "show px status"})
+    result = _batch(device_id, ["show px status"])
+    if _batch_rejected(result):
+        return client._err(_PX_STATUS_UNAVAILABLE, result.get("status_code", 400), "INVALID_COMMAND")
+    return result
 
 
 @write_tool
@@ -656,7 +809,7 @@ def start_px_client(device_id: str, confirm: bool = False) -> dict:
     guard = _check_cli_write("start_px_client")
     if guard:
         return guard
-    return _call_post(device_id, "/config/batch", {"commands": "set px client enable"})
+    return _batch(device_id, ["set px client enable"])
 
 
 @write_tool
@@ -664,14 +817,25 @@ def stop_px_client(device_id: str, confirm: bool = False) -> dict:
     """Disable the Percepxion client. Requires confirm=True and SLC_CLI_WRITE_ENABLED=true.
 
     The client disconnects from Percepxion cloud. Shutdown takes 60-120 seconds.
-    Use get_px_status to verify the client has stopped.
+    Use get_px_status to verify the client has stopped, on firmware that allows it.
     """
     if not confirm:
         return {"ok": False, "error": "Set confirm=True to stop the Percepxion client."}
     guard = _check_cli_write("stop_px_client")
     if guard:
         return guard
-    return _call_post(device_id, "/config/batch", {"commands": "set px client disable"})
+    return _batch(device_id, ["set px client disable"])
+
+
+_PX_NOT_RUNNING = "Status of Client: not running"
+
+# Wait used between restart steps; tests replace it.
+_sleep = time.sleep
+
+
+def _px_status_text(result: dict) -> str:
+    messages = (result.get("data") or {}).get("message", [])
+    return "\n".join(messages) if isinstance(messages, list) else str(messages)
 
 
 @write_tool
@@ -682,39 +846,60 @@ def restart_px_client(
 ) -> dict:
     """Restart the Percepxion client. Requires confirm=True and SLC_CLI_WRITE_ENABLED=true.
 
-    Sends disable, polls until the client reaches 'not running' state (up to timeout_seconds),
-    then sends enable. Shutdown takes 60-120 seconds in practice; the default timeout is 120s.
-    Returns an error if the client does not stop within timeout_seconds.
+    Sends disable, waits for the client to stop, then sends enable. Shutdown takes
+    60-120 seconds in practice; timeout_seconds (default 120) bounds the wait.
+
+    On firmware that runs show commands through the API, the tool polls
+    'show px status' every 5 seconds until the client reports it isn't running. On
+    current firmware, which doesn't, it waits the full timeout_seconds instead and
+    reports stop_confirmed=false.
+
+    The tool always sends enable once it has sent disable, also when a status poll
+    fails or the client hasn't stopped by the timeout, so a failed restart doesn't
+    leave the client off. Errors in that case say what happened.
     """
     if not confirm:
         return {"ok": False, "error": "Set confirm=True to restart the Percepxion client."}
     guard = _check_cli_write("restart_px_client")
     if guard:
         return guard
+    timeout_seconds = max(5, int(timeout_seconds))
+
+    # Probe first: the status read changes nothing, so an error here stops the
+    # restart before the client is touched.
+    probe = _batch(device_id, ["show px status"])
+    if probe["ok"]:
+        can_poll = True
+    elif _batch_rejected(probe):
+        can_poll = False
+    else:
+        return probe
 
     gate = _write_gate("restart_px_client")
     if gate:
         return gate
-    disable_result = _call_post(device_id, "/config/batch", {"commands": "set px client disable"})
+    disable_result = _batch(device_id, ["set px client disable"])
     if not disable_result["ok"]:
         return disable_result
 
-    elapsed = 0
-    while elapsed < timeout_seconds:
-        time.sleep(5)
-        elapsed += 5
-        status = _call_post(device_id, "/config/batch", {"commands": "show px status"})
-        if not status["ok"]:
-            return status
-        messages = status.get("data", {}).get("message", [])
-        output = "\n".join(messages) if isinstance(messages, list) else str(messages)
-        if "Status of Client: not running" in output:
-            break
+    stopped = False
+    problem = ""
+    if can_poll:
+        elapsed = 0
+        while elapsed < timeout_seconds:
+            _sleep(5)
+            elapsed += 5
+            status = _batch(device_id, ["show px status"])
+            if not status["ok"]:
+                problem = f"a status poll failed ({status['error']})"
+                break
+            if _PX_NOT_RUNNING in _px_status_text(status):
+                stopped = True
+                break
+        else:
+            problem = f"the client did not report stopped within {timeout_seconds}s"
     else:
-        return client._err(
-            f"Timeout: Percepxion client did not stop within {timeout_seconds}s. "
-            "Try stop_px_client first and wait before calling restart_px_client again."
-        )
+        _sleep(timeout_seconds)
 
     gate = _write_gate("restart_px_client")
     if gate:
@@ -723,7 +908,27 @@ def restart_px_client(
             + " Start it with start_px_client once writes are on."
         )
         return gate
-    return _call_post(device_id, "/config/batch", {"commands": "set px client enable"})
+    enable_result = _batch(device_id, ["set px client enable"])
+    if not enable_result["ok"]:
+        enable_result["error"] = (
+            "The Percepxion client was stopped, and starting it again failed: "
+            + enable_result["error"] + " Start it with start_px_client."
+        )
+        return enable_result
+    if problem:
+        return client._err(
+            f"Restart not confirmed: {problem}. The client was sent enable anyway; "
+            "check its status before relying on it."
+        )
+    result = dict(enable_result)
+    result["stop_confirmed"] = stopped
+    if not can_poll:
+        result["note"] = (
+            f"This firmware can't report the client status through the API, so the tool "
+            f"waited {timeout_seconds}s between disable and enable. Confirm the client "
+            "reconnected in Percepxion or with 'show px status' on the device CLI."
+        )
+    return result
 
 
 # ---------------------------------------------------------------------------

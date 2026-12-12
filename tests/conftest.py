@@ -1,5 +1,23 @@
+import os
+import re
+
 import pytest
 from pytest_httpserver import HTTPServer
+
+# Variables that point the server at a real device or a real Percepxion. The server
+# loads a local dotenv file at import, so without this a test that misses a mock
+# would talk to whatever lab device that file names.
+_DEVICE_ENV = re.compile(
+    r"^(SLC_.*_(IP|USERNAME|PASSWORD|TOTP_SECRET)(_FILE)?|SLC_(USERNAME|PASSWORD|TOTP_SECRET)(_FILE)?"
+    r"|PERCEPXION_(API_URL|USERNAME|PASSWORD)(_FILE)?)$"
+)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_devices(monkeypatch):
+    for name in list(os.environ):
+        if _DEVICE_ENV.match(name):
+            monkeypatch.delenv(name)
 
 FAKE_TOKEN = "fake-integration-token-xyz"
 

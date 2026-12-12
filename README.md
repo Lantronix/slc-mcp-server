@@ -48,6 +48,8 @@ Set environment variables before starting the server, or put them in a `.env` fi
 | `SLC_{KEY}_PASSWORD` |, | Per-device password |
 | `SLC_{KEY}_TOTP_SECRET` |, | Per-device TOTP secret |
 | `SLC_VERIFY_SSL` | `true` | Set to `false` only for lab devices with self-signed certificates. Never disable in production. |
+| `SLC_REQUEST_TIMEOUT` | `30` | Seconds to wait for a device API answer |
+| `SLC_BATCH_TIMEOUT` | `90` | Seconds to wait for `/config/batch`, which runs every command before it answers |
 | `SLC_CREDENTIAL_PROVIDER` | `env` | Credential backend: `env`, `vault`, `aws`, `azure`, `percepxion`, `cyberark`, `command` |
 | `*_FILE` forms | unset | Every username, password and TOTP secret variable above also accepts a `_FILE` form (`SLC_PASSWORD_FILE`, `SLC_{KEY}_PASSWORD_FILE`, `SLC_TOTP_SECRET_FILE`, ...) that reads the value from the first line of a file, for Docker and Kubernetes secrets. Set one form, not both. Used by the `env` and `percepxion` providers. |
 | `SLC_KNOWN_DEVICE_IDS` | unset | `env` and `command` providers. Comma-separated allow-list of device_ids. When set, rejects any device_id not in this list before attempting the default-credential fallback. Opt-in; leave unset for the default single-device lab workflow below. |
@@ -165,7 +167,7 @@ The server enforces a CLI policy layer on top of the SLC device's own permission
 
 **Built-in deny list** (always blocked unless `SLC_CLI_YOLO=true`): `factory-reset`, `write erase`, `erase startup-config`, `erase flash`, `reload`, `reboot`, `format`, `shutdown`, `power off`, `reset system`, `init 0`, `halt`.
 
-Read-only commands (`show`, `diag`, `ping`, `traceroute`, etc.) are always permitted regardless of `SLC_CLI_WRITE_ENABLED`. The `get_px_status` tool is always permitted. While the server is read-only (`MCP_READ_ONLY=true`, or `MCP_WRITES_UNTIL` has passed), `SLC_CLI_WRITE_ENABLED` and `SLC_CLI_YOLO` count as `false`.
+Read-only commands (`show`, `diag`, `ping`, `traceroute`, etc.) always pass this policy regardless of `SLC_CLI_WRITE_ENABLED`, and `get_px_status` is always permitted. The device decides what it runs: Current SLC firmware runs only `set` commands and the `admin banner`, `admin events`, `admin ftp`, `admin site`, `admin system`, `admin web` and `connect global` commands in a batch, and rejects the whole batch (code `INVALID_COMMAND`, nothing runs) if any line falls outside that list. Earlier firmware also ran other commands, `show` included. While the server is read-only (`MCP_READ_ONLY=true`, or `MCP_WRITES_UNTIL` has passed), `SLC_CLI_WRITE_ENABLED` and `SLC_CLI_YOLO` count as `false`.
 
 This policy layer sits in addition to the SLC device's own user role restrictions. A command that passes the MCP policy layer can still be rejected by the device if the configured account lacks the required role.
 
@@ -237,8 +239,8 @@ When both servers are configured: prefer `apply_config_commands` for a directly-
 |---|---|
 | `get_system_status(device_id)` | System status (uptime, state, etc.) |
 | `get_system_version(device_id)` | Firmware and software version |
-| `get_system_identity(device_id)` | Hostname, description, contact, location |
-| `update_system_identity(device_id, hostname, description, confirm=True)` | Update hostname or description |
+| `get_system_identity(device_id)` | Hostname, device ID, serial number, site tag, rack location |
+| `update_system_identity(device_id, hostname, site_tag, rack_row, rack_cluster, rack, confirm=True)` | Update any of these fields; the tool reads the current identity and sends it back with the changes |
 | `get_ztp_status(device_id)` | Zero Touch Provisioning status |
 | `reboot_device(device_id, confirm=True)` | Reboot the device |
 
@@ -268,7 +270,7 @@ When both servers are configured: prefer `apply_config_commands` for a directly-
 | `check_firmware_updates(device_id)` | Check for available updates |
 | `get_firmware_bootbank(device_id)` | Active boot bank (1 or 2) |
 | `set_firmware_bootbank(device_id, bank, confirm=True)` | Set boot bank for next reboot |
-| `firmware_update(device_id, preserveconfig=True, confirm=True)` | Trigger firmware update |
+| `firmware_update(device_id, file_url, key, preserveconfig=True, reboot_after_update=False, description="", confirm=True)` | Update firmware from a URL the device downloads; `key` is the 32-character checksum published with the file |
 | `get_firmware_log(device_id)` | Log from the most recent update |
 
 ### Config Management
@@ -277,7 +279,7 @@ When both servers are configured: prefer `apply_config_commands` for a directly-
 |---|---|
 | `save_config(device_id, confirm=True)` | Save running config to non-volatile storage |
 | `export_config_commands(device_id)` | Export config as replayable CLI commands |
-| `apply_config_commands(device_id, commands, confirm=True)` | Apply CLI config commands, returns output. Read-only by default (`SLC_CLI_WRITE_ENABLED=false`). |
+| `apply_config_commands(device_id, commands, confirm=True)` | Apply CLI configuration commands in one batch and return their output. Write commands need `SLC_CLI_WRITE_ENABLED=true`. A batch the device rejects returns the lines outside its allowlist in `unsupported_commands` |
 | `restore_config_baseline(device_id, confirm=True)` | Restore saved baseline config |
 | `export_config_for_edit(device_id)` | Export full config blob for editing |
 | `factory_reset(device_id, confirm="FACTORY RESET")` | Reset to factory defaults (irreversible) |
@@ -295,10 +297,10 @@ Tools for managing the Percepxion cloud client running on the SLC device. Status
 
 | Tool | Description |
 |---|---|
-| `get_px_status(device_id)` | Percepxion client status: enable state, connection, server URL, last heartbeat |
+| `get_px_status(device_id)` | Percepxion client status: enable state, connection, server URL, last heartbeat. Current SLC firmware doesn't run `show` through the API; there it returns an `INVALID_COMMAND` error pointing to the device CLI or Percepxion |
 | `start_px_client(device_id, confirm=True)` | Enable the Percepxion client (registers with cloud in ~30s) |
 | `stop_px_client(device_id, confirm=True)` | Disable the Percepxion client (shutdown takes 60-120s) |
-| `restart_px_client(device_id, confirm=True, timeout_seconds=120)` | Disable, wait for stopped state, then enable |
+| `restart_px_client(device_id, confirm=True, timeout_seconds=120)` | Disable, wait for the client to stop, then enable. Polls `show px status` where the firmware allows it, otherwise waits `timeout_seconds` and returns `stop_confirmed: false`. Always sends enable once it has sent disable |
 
 ### Admin
 
