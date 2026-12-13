@@ -1,6 +1,6 @@
 # SLC MCP Server, Tool Reference
 
-38 tools: 33 cover the SLC 9000 REST API v2, 4 manage the Percepxion client on the device (`get_px_status`, `start_px_client`, `stop_px_client`, `restart_px_client`) and `run_show_command` reads CLI-only status over SSH. API base path: `/api/v2`. Authoritative spec: `SLC-API-v2-9_7_0_0R21-bundled.yaml`.
+41 tools: 33 cover the SLC 9000 REST API v2, 7 read or manage the Percepxion client on the device (`get_px_status`, `get_px_settings`, `test_px_connection`, `check_px_enrollment`, `start_px_client`, `stop_px_client`, `restart_px_client`) and `run_show_command` reads CLI-only status over SSH. API base path: `/api/v2`. Authoritative spec: `SLC-API-v2-9_7_0_0R21-bundled.yaml`.
 
 All tools return `{"ok": true, "data": {...}}` on success or `{"ok": false, "error": "..."}` on failure.
 
@@ -74,7 +74,7 @@ All tools return `{"ok": true, "data": {...}}` on success or `{"ok": false, "err
 | `export_config_commands` | Export config as a list of replayable CLI commands. Useful for backup and drift detection. | `GET /config/commands` |
 | `apply_config_commands` | Apply a list of CLI configuration commands in one batch, synchronously. `data.message` holds one entry per command. Requires `confirm=True`. Commands pass through CLI policy before sending; write commands need `SLC_CLI_WRITE_ENABLED=true`. Current SLC firmware runs only `set` commands and the `admin banner`, `admin events`, `admin ftp`, `admin site`, `admin system`, `admin web` and `connect global` commands in a batch, and rejects the whole batch (code `INVALID_COMMAND`, nothing runs) if any line falls outside that list. Earlier firmware also ran other commands, `show` included. A rejected batch returns the lines outside the list in `unsupported_commands`. | `POST /config/batch` |
 | `restore_config_baseline` | Restore the saved baseline config. Requires `confirm=True`. Returns 404 if no baseline exists. | `POST /config/baseline` |
-| `export_config_for_edit` | Export raw config blob for editing. | `POST /config/edit` |
+| `export_config_for_edit` | Configuration records with current values, types and valid ranges. No `groups` returns an index; named groups return those records; `ALLGROUPS` returns all. Secret-looking values are redacted. The device sends this body without its outer braces; the tool parses it. | `POST /config/edit` |
 | `factory_reset` | Reset to factory defaults. Pass `confirm='FACTORY RESET'` (exact string). Irreversible. | `POST /config/factory_reset` |
 
 ## Users
@@ -91,6 +91,9 @@ These tools manage the Percepxion cloud client running on the SLC device. They r
 | Tool | Description | API endpoint |
 |------|-------------|--------------|
 | `get_px_status` | Get Percepxion client status: enable state, connection, server URL, heartbeat, as text plus `data.parsed` fields. Always permitted. Where the firmware doesn't run `show` through the API, it reads the same output over SSH (`data.source: ssh`). | `POST /config/batch` (`show px status`), else SSH |
+| `get_px_settings` | Client settings as structured fields from the `consoleflow` config record: connection mode, both server blocks, Device ID, serial number, name, intervals, flags, timeouts, proxy (no password). | `POST /config/edit` |
+| `test_px_connection` | The device's connection test against the active registration host, parsed. The device doesn't check certificates in this test. | `POST /config/batch` (`show px connecttest`), or SSH |
+| `check_px_enrollment` | Combines settings, status and (when unregistered) the connection test into one verdict, `fix_on`, `next_step` and an `import_payload` for percepxion-mcp-server. Read-only. | The three above |
 | `start_px_client` | Enable the Percepxion client. Client registers with cloud in ~30s. Requires `confirm=True`. | `POST /config/batch` (`set px client enable`) |
 | `stop_px_client` | Disable the Percepxion client. Shutdown takes 60-120s. Requires `confirm=True`. | `POST /config/batch` (`set px client disable`) |
 | `restart_px_client` | Disable, wait for the client to stop, then enable. Polls `show px status` every 5s through the API or over SSH (`status_source`, default 120s timeout); if neither works it waits `timeout_seconds` and returns `stop_confirmed: false`. Once disable is sent, enable is always sent, also after a failed poll or a timeout. Requires `confirm=True`. | `POST /config/batch` |

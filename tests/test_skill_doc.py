@@ -27,17 +27,19 @@ COMPANION_TOOLS = {
     "get_device_config",
     "update_firmware_by_smart_group",
     "investigate_audit_logs",
+    "get_device_details",
+    "import_and_assign_devices",
 }
 
 # Backticked tokens that match the verb-first pattern but are parameters, not tools.
-NON_TOOL_TOKENS = set()
+NON_TOOL_TOKENS = {"import_payload"}
 
 # Verb-first prefixes used by tool names across both servers.
 TOOL_NAME_RE = re.compile(
     r"^(get|list|send|create|delete|update|import|reboot|remove|unassign|request"
     r"|search|investigate|download|query|clone|firmware|login|reconfigure|apply"
     r"|export|save|restore|check|set|start|stop|restart|terminate|logout"
-    r"|configure|factory|run)_[a-z0-9_]+$"
+    r"|configure|factory|run|test)_[a-z0-9_]+$"
 )
 
 

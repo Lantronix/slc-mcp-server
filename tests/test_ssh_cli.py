@@ -52,7 +52,7 @@ def test_cli_error():
 
 def test_parse_px_status_not_running():
     parsed = ssh_cli.parse_px_status("Status of Client: not running\n")
-    assert parsed == {"client_status": "not running", "running": False}
+    assert parsed == {"client_status": "not running", "running": False, "registered": False}
 
 
 class _FakeChannel:

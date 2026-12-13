@@ -1,0 +1,13 @@
+Status of Client: running (registered to cloud: percepxion.ai)
+Server: version: 6.14.0
+        release date: 2026-10-31T11:27:19-0700
+        product type: cloud
+Status of Web Control: not running
+  Current Time: 12/13/26 03:00
+  Initialized at: 12/12/26 22:45
+  Registered at: 12/12/26 22:45
+  Telemetry Handshake skipped (no tenant) at: 12/12/26 22:45
+  Messaging connected at: 12/12/26 22:45
+  Primary Interface on Eth1 at: 12/12/26 22:45
+  Checked for Content at: 12/12/26 22:45
+  Status sent at: 12/13/26 02:59

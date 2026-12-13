@@ -312,31 +312,65 @@ def cli_error(output: str) -> str | None:
 
 
 def parse_px_status(output: str) -> dict:
-    """Fields from 'show px status' output."""
+    """Fields from 'show px status' (or 'show px') output.
+
+    registered_mode is the instance type the client reports ("cloud", or the
+    on-premises wording the firmware prints). tenant_assigned is False when the
+    telemetry handshake was skipped because Percepxion has the unit in no
+    organization, True after a completed handshake, and absent when the output
+    doesn't say. errors lists status lines that report a failure.
+    """
     parsed: dict = {}
+    errors: list[str] = []
     for raw in output.splitlines():
         line = raw.strip()
         if line.startswith("Status of Client:"):
             value = line.split(":", 1)[1].strip()
             parsed["client_status"] = value.split(" (", 1)[0].strip()
-            m = re.search(r"registered to cloud: ([^)]+)\)", value)
+            m = re.search(r"registered to ([^:()]+): ([^)]+)\)", value)
             if m:
-                parsed["registered_to"] = m.group(1).strip()
+                parsed["registered_mode"] = m.group(1).strip()
+                parsed["registered_to"] = m.group(2).strip()
+            elif "(" in value:
+                parsed["client_detail"] = value.split("(", 1)[1].rstrip(")").strip()
         elif line.startswith("Status of Web Control:"):
-            parsed["web_control_status"] = line.split(":", 1)[1].strip()
+            value = line.split(":", 1)[1].strip()
+            parsed["web_control_status"] = value
+            parsed["web_control_running"] = value.lower().startswith("running")
         elif line.startswith("Server: version:"):
             parsed["server_version"] = line.split(":", 2)[2].strip()
         elif line.startswith("product type:"):
             parsed["server_type"] = line.split(":", 1)[1].strip()
+        elif line.startswith("release date:"):
+            parsed["server_release_date"] = line.split(":", 1)[1].strip()
+        elif line.startswith("Telemetry Handshake skipped"):
+            parsed["tenant_assigned"] = False
+            m = re.search(r" at: (.+)$", line)
+            if m:
+                parsed["telemetry_handshake_skipped_at"] = m.group(1).strip()
+        elif line.startswith("Telemetry Handshake"):
+            parsed["tenant_assigned"] = True
+            m = re.search(r" at: (.+)$", line)
+            if m:
+                parsed["telemetry_handshake_at"] = m.group(1).strip()
         else:
             for key, label in (
                 ("registered_at", "Registered at:"),
                 ("messaging_connected_at", "Messaging connected at:"),
+                ("web_control_connected_at", "Web Control connected at:"),
                 ("status_sent_at", "Status sent at:"),
+                ("checked_for_content_at", "Checked for Content at:"),
                 ("initialized_at", "Initialized at:"),
                 ("current_time", "Current Time:"),
             ):
                 if line.startswith(label):
                     parsed[key] = line[len(label):].strip()
+                    break
+            else:
+                if re.search(r"(?i)\b(fail(ed|ure)?|error|unable|denied|invalid)\b", line):
+                    errors.append(line)
     parsed["running"] = parsed.get("client_status", "").lower().startswith("running")
+    parsed["registered"] = "registered_to" in parsed
+    if errors:
+        parsed["errors"] = errors
     return parsed

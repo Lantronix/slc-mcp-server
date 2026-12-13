@@ -68,6 +68,9 @@ EXPECTED_READ_TOOLS = {
     "export_config_for_edit",
     "get_sysadmin_user",
     "get_px_status",
+    "get_px_settings",
+    "test_px_connection",
+    "check_px_enrollment",
 }
 
 POLICY_ENV = ("MCP_READ_ONLY", "MCP_WRITES_UNTIL", "SLC_CLI_WRITE_ENABLED", "SLC_CLI_YOLO")
@@ -150,7 +153,7 @@ def test_classification_is_complete():
 
 def test_default_tool_list_is_unchanged():
     names = [t.name for t in _run(server.mcp.list_tools())]
-    assert len(names) == 38
+    assert len(names) == 41
     assert set(names) == EXPECTED_READ_TOOLS | EXPECTED_WRITE_TOOLS
 
 
@@ -342,7 +345,7 @@ def test_read_only_start_registers_no_write_tool_and_refuses_by_name(tmp_path, p
     assert result["cli_write_enabled"] is False
 
 
-def test_default_start_in_fresh_interpreter_lists_all_38(tmp_path):
+def test_default_start_in_fresh_interpreter_lists_all_41(tmp_path):
     result = _probe(tmp_path)
     assert set(result["tools"]) == EXPECTED_READ_TOOLS | EXPECTED_WRITE_TOOLS
 
