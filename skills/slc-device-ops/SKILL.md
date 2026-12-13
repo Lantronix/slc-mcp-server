@@ -114,7 +114,7 @@ Both paths run commands on the SLC's own CLI, never interactively on managed dev
 1. `get_slc_ports(device_id)` for all serial ports; `get_slc_port(device_id, port_id="4")` for one (`port_id` is a string).
 2. `get_managed_devices(device_id)` for the inventory of what's cabled to those ports; `get_managed_device(device_id, managed_device_id)` for one.
 3. `get_connections(device_id)` for active connections.
-4. Current SLC firmware doesn't run `show` commands through the API, so CLI views the ports API doesn't expose come from the device CLI or Percepxion. On earlier firmware, `apply_config_commands(device_id, commands=["show deviceport port 4"])` returns them synchronously.
+4. For CLI views the ports API doesn't expose, `run_show_command(device_id, command="show deviceport port 4")` reads them over SSH on any firmware. It takes one `show` command only; anything else is refused before it reaches the device.
 
 ### Config Backup, Change, Restore
 
@@ -141,8 +141,8 @@ Both paths run commands on the SLC's own CLI, never interactively on managed dev
 
 The SLC runs a Percepxion cloud client; these tools manage it from the device side (useful when onboarding a device into Percepxion or debugging cloud connectivity).
 
-1. `get_px_status(device_id)`: enable state, connection, server URL, last heartbeat. On current SLC firmware it returns an `INVALID_COMMAND` error instead, because the device doesn't run `show` through the API; check the device in Percepxion.
-2. `start_px_client(device_id, confirm=True)`: registers with the cloud in roughly 30 seconds. `stop_px_client` takes 60-120 seconds to shut down. `restart_px_client(..., timeout_seconds=120)` sequences stop-wait-start; where the firmware can't report status it waits the full timeout and returns `stop_confirmed: false`, so confirm the reconnection in Percepxion. All three require `SLC_CLI_WRITE_ENABLED=true`.
+1. `get_px_status(device_id)`: enable state, connection, server URL, last heartbeat, with `data.parsed.running` and `registered_to` ready to read. On current SLC firmware the server reads it over SSH (`data.source: ssh`). An `SSH_FAILED` error usually means the device's host key isn't trusted yet or changed after a factory reset: report the message to the operator, don't loop.
+2. `start_px_client(device_id, confirm=True)`: registers with the cloud in roughly 30 seconds. `stop_px_client` takes 60-120 seconds to shut down. `restart_px_client(..., timeout_seconds=120)` sequences stop-wait-start and confirms the stop through the API or over SSH; if it can't read status at all it waits the full timeout and returns `stop_confirmed: false`, so confirm the reconnection with `get_px_status`. All three require `SLC_CLI_WRITE_ENABLED=true`.
 
 ---
 

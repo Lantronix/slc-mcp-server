@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 
 mcp = FastMCP("slc-mcp-server")
 
-from slc_mcp import cli_policy, client, write_policy
+from slc_mcp import cli_policy, client, ssh_cli, write_policy
 from slc_mcp.cli_policy import CLIPolicyViolation
 from slc_mcp.providers import CredentialError, get_provider
 from slc_mcp.session import SessionManager
@@ -283,10 +283,53 @@ def _batch_rejected(result: dict) -> bool:
 
 
 _PX_STATUS_UNAVAILABLE = (
-    "This SLC firmware doesn't run show commands through the API, so the Percepxion "
-    "client status can't be read here. Run 'show px status' on the device CLI, or check "
-    "the device in Percepxion."
+    "This SLC firmware doesn't run show commands through the API, and reading the "
+    "Percepxion client status over SSH failed: {reason} Run 'show px status' on the "
+    "device CLI, or check the device in Percepxion."
 )
+
+
+def _open_cli(device_id: str) -> "ssh_cli.SlcCli":
+    """An open SSH CLI session to the device, using its API credentials.
+
+    Raises CredentialError or ssh_cli.SSHCLIError.
+    """
+    creds = _sessions._provider.get_credentials(device_id)
+    return ssh_cli.SlcCli(creds["ip"], creds["username"], creds["password"]).open()
+
+
+def _cli_show(device_id: str, command: str) -> dict:
+    """Run one validated show command over SSH and return the envelope."""
+    try:
+        cli = _open_cli(device_id)
+    except (CredentialError, ssh_cli.SSHCLIError) as exc:
+        return client._err(str(exc), code="SSH_FAILED")
+    try:
+        output = cli.run(command)
+    except ssh_cli.SSHCLIError as exc:
+        return client._err(str(exc), code="SSH_FAILED")
+    finally:
+        cli.close()
+    error = ssh_cli.cli_error(output)
+    if error:
+        return client._err(f"The device CLI refused '{command}': {error}", code="CLI_ERROR")
+    return client._ok({"command": command, "output": output, "source": "ssh"})
+
+
+def _px_status_ssh(device_id: str) -> dict:
+    result = _cli_show(device_id, "show px status")
+    if not result["ok"]:
+        return client._err(
+            _PX_STATUS_UNAVAILABLE.format(reason=result["error"]),
+            result.get("status_code", 0),
+            result.get("code", ""),
+        )
+    output = result["data"]["output"]
+    return client._ok({
+        "message": [output],
+        "parsed": ssh_cli.parse_px_status(output),
+        "source": "ssh",
+    })
 
 
 def _call_delete(device_id: str, path: str) -> dict:
@@ -692,8 +735,8 @@ def apply_config_commands(device_id: str, commands: list[str], confirm: bool = F
     if _batch_rejected(result):
         result["unsupported_commands"] = batch_unsupported_lines(commands)
         result["error"] = (
-            "The device rejected the batch, so no command ran: " + result["error"]
-            + " This firmware accepts only set commands and the admin banner, events, ftp,"
+            "The device rejected the batch, so no command ran: " + result["error"].rstrip(".")
+            + ". This firmware accepts only set commands and the admin banner, events, ftp,"
             " site, system and web and connect global commands in a batch."
         )
     return result
@@ -788,13 +831,42 @@ def get_px_status(device_id: str) -> dict:
     SLC_CLI_WRITE_ENABLED.
 
     Current SLC firmware doesn't run show commands through the API. There the tool
-    returns an error with code INVALID_COMMAND; read the status on the device CLI
-    or in Percepxion instead.
+    reads the same output over SSH (data.source is "ssh") and adds data.parsed:
+    client_status, running, registered_to, server_version, registered_at,
+    messaging_connected_at and status_sent_at. SSH uses the device's API
+    credentials and checks the host key (see SLC_SSH_HOST_KEY_POLICY).
     """
     result = _batch(device_id, ["show px status"])
     if _batch_rejected(result):
-        return client._err(_PX_STATUS_UNAVAILABLE, result.get("status_code", 400), "INVALID_COMMAND")
+        return _px_status_ssh(device_id)
+    if result["ok"]:
+        messages = (result.get("data") or {}).get("message", [])
+        text = "\n".join(messages) if isinstance(messages, list) else str(messages)
+        result["data"]["parsed"] = ssh_cli.parse_px_status(text)
+        result["data"]["source"] = "api"
     return result
+
+
+@read_tool
+def run_show_command(device_id: str, command: str) -> dict:
+    """Run one read-only 'show' command on the device CLI over SSH and return its output.
+
+    For status the REST API doesn't expose, such as 'show px status', 'show cli' or
+    'show deviceport ...'. Only a single command starting with 'show' is accepted,
+    using letters, digits, spaces and . _ - / : , = characters; the server's CLI
+    policy (deny and permit lists) applies as well. SSH uses the device's API
+    credentials and checks the host key (SLC_SSH_HOST_KEY_POLICY: strict by default,
+    or tofu). Output paging must be off for the account.
+
+    Returns data.output, the command's text without the echo and prompt. A command
+    the CLI refuses returns an error with code CLI_ERROR.
+    """
+    try:
+        cmd = ssh_cli.validate_show_command(command)
+        cli_policy.check_command(cmd)
+    except (ssh_cli.SSHCLIError, CLIPolicyViolation) as exc:
+        return client._err(str(exc))
+    return _cli_show(device_id, cmd)
 
 
 @write_tool
@@ -849,10 +921,10 @@ def restart_px_client(
     Sends disable, waits for the client to stop, then sends enable. Shutdown takes
     60-120 seconds in practice; timeout_seconds (default 120) bounds the wait.
 
-    On firmware that runs show commands through the API, the tool polls
-    'show px status' every 5 seconds until the client reports it isn't running. On
-    current firmware, which doesn't, it waits the full timeout_seconds instead and
-    reports stop_confirmed=false.
+    The tool polls 'show px status' every 5 seconds until the client reports it
+    isn't running: through the API where the firmware runs show commands, otherwise
+    over SSH (data.status_source says which). If neither works it waits the full
+    timeout_seconds instead and reports stop_confirmed=false with the reason.
 
     The tool always sends enable once it has sent disable, also when a status poll
     fails or the client hasn't stopped by the timeout, so a failed restart doesn't
@@ -868,12 +940,40 @@ def restart_px_client(
     # Probe first: the status read changes nothing, so an error here stops the
     # restart before the client is touched.
     probe = _batch(device_id, ["show px status"])
+    cli = None
+    ssh_problem = ""
     if probe["ok"]:
         can_poll = True
     elif _batch_rejected(probe):
-        can_poll = False
+        try:
+            cli = _open_cli(device_id)
+            cli.run("show px status")
+            can_poll = True
+        except (CredentialError, ssh_cli.SSHCLIError) as exc:
+            if cli is not None:
+                cli.close()
+                cli = None
+            can_poll = False
+            ssh_problem = str(exc)
     else:
         return probe
+
+    def poll() -> dict:
+        if cli is None:
+            return _batch(device_id, ["show px status"])
+        try:
+            return client._ok({"message": [cli.run("show px status")]})
+        except ssh_cli.SSHCLIError as exc:
+            return client._err(str(exc))
+
+    try:
+        return _restart_px(device_id, timeout_seconds, can_poll, poll, cli, ssh_problem)
+    finally:
+        if cli is not None:
+            cli.close()
+
+
+def _restart_px(device_id, timeout_seconds, can_poll, poll, cli, ssh_problem) -> dict:
 
     gate = _write_gate("restart_px_client")
     if gate:
@@ -889,7 +989,7 @@ def restart_px_client(
         while elapsed < timeout_seconds:
             _sleep(5)
             elapsed += 5
-            status = _batch(device_id, ["show px status"])
+            status = poll()
             if not status["ok"]:
                 problem = f"a status poll failed ({status['error']})"
                 break
@@ -922,11 +1022,13 @@ def restart_px_client(
         )
     result = dict(enable_result)
     result["stop_confirmed"] = stopped
+    result["status_source"] = ("ssh" if cli is not None else "api") if can_poll else "none"
     if not can_poll:
         result["note"] = (
-            f"This firmware can't report the client status through the API, so the tool "
-            f"waited {timeout_seconds}s between disable and enable. Confirm the client "
-            "reconnected in Percepxion or with 'show px status' on the device CLI."
+            f"The client status couldn't be read through the API or over SSH "
+            f"({ssh_problem}), so the tool waited {timeout_seconds}s between disable and "
+            "enable. Confirm the client reconnected with get_px_status, in Percepxion, or "
+            "with 'show px status' on the device CLI."
         )
     return result
 

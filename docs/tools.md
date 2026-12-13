@@ -1,6 +1,6 @@
 # SLC MCP Server, Tool Reference
 
-37 tools: 33 cover the SLC 9000 REST API v2 and 4 manage the Percepxion client on the device (`get_px_status`, `start_px_client`, `stop_px_client`, `restart_px_client`). API base path: `/api/v2`. Authoritative spec: `SLC-API-v2-9_7_0_0R21-bundled.yaml`.
+38 tools: 33 cover the SLC 9000 REST API v2, 4 manage the Percepxion client on the device (`get_px_status`, `start_px_client`, `stop_px_client`, `restart_px_client`) and `run_show_command` reads CLI-only status over SSH. API base path: `/api/v2`. Authoritative spec: `SLC-API-v2-9_7_0_0R21-bundled.yaml`.
 
 All tools return `{"ok": true, "data": {...}}` on success or `{"ok": false, "error": "..."}` on failure.
 
@@ -90,10 +90,16 @@ These tools manage the Percepxion cloud client running on the SLC device. They r
 
 | Tool | Description | API endpoint |
 |------|-------------|--------------|
-| `get_px_status` | Get Percepxion client status: enable state, connection, server URL, heartbeat. Always permitted. Current SLC firmware doesn't run `show` through the API; there it returns an `INVALID_COMMAND` error that points to the device CLI or Percepxion. | `POST /config/batch` (`show px status`) |
+| `get_px_status` | Get Percepxion client status: enable state, connection, server URL, heartbeat, as text plus `data.parsed` fields. Always permitted. Where the firmware doesn't run `show` through the API, it reads the same output over SSH (`data.source: ssh`). | `POST /config/batch` (`show px status`), else SSH |
 | `start_px_client` | Enable the Percepxion client. Client registers with cloud in ~30s. Requires `confirm=True`. | `POST /config/batch` (`set px client enable`) |
 | `stop_px_client` | Disable the Percepxion client. Shutdown takes 60-120s. Requires `confirm=True`. | `POST /config/batch` (`set px client disable`) |
-| `restart_px_client` | Disable, wait for the client to stop, then enable. Polls `show px status` every 5s where the firmware runs it (default 120s timeout); otherwise waits `timeout_seconds` and returns `stop_confirmed: false`. Once disable is sent, enable is always sent, also after a failed poll or a timeout. Requires `confirm=True`. | `POST /config/batch` |
+| `restart_px_client` | Disable, wait for the client to stop, then enable. Polls `show px status` every 5s through the API or over SSH (`status_source`, default 120s timeout); if neither works it waits `timeout_seconds` and returns `stop_confirmed: false`. Once disable is sent, enable is always sent, also after a failed poll or a timeout. Requires `confirm=True`. | `POST /config/batch` |
+
+## CLI reads over SSH
+
+| Tool | Description | Transport |
+|------|-------------|-----------|
+| `run_show_command` | Run one read-only `show` command and return its output. The command must start with `show`, be one line, and use only letters, digits, spaces and `. _ - / : , =`; the CLI policy also applies. A command the CLI refuses returns code `CLI_ERROR`; SSH failures return `SSH_FAILED`. | SSH, host key checked per `SLC_SSH_HOST_KEY_POLICY` |
 
 ## Destructive Operation Safety
 

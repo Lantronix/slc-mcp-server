@@ -50,6 +50,10 @@ Set environment variables before starting the server, or put them in a `.env` fi
 | `SLC_VERIFY_SSL` | `true` | Set to `false` only for lab devices with self-signed certificates. Never disable in production. |
 | `SLC_REQUEST_TIMEOUT` | `30` | Seconds to wait for a device API answer |
 | `SLC_BATCH_TIMEOUT` | `90` | Seconds to wait for `/config/batch`, which runs every command before it answers |
+| `SLC_SSH_HOST_KEY_POLICY` | `strict` | Host-key check for the SSH fallback: `strict` (the key must already be in the known_hosts file) or `tofu` (save an unknown key on first use, refuse a changed one) |
+| `SLC_SSH_KNOWN_HOSTS` | `~/.ssh/known_hosts` | known_hosts file the SSH fallback reads, and writes in `tofu` mode. In Docker, mount it into the container |
+| `SLC_SSH_PORT` | `22` | Device SSH port |
+| `SLC_SSH_TIMEOUT` | `20` | Seconds to wait for the SSH connection and each CLI prompt |
 | `SLC_CREDENTIAL_PROVIDER` | `env` | Credential backend: `env`, `vault`, `aws`, `azure`, `percepxion`, `cyberark`, `command` |
 | `*_FILE` forms | unset | Every username, password and TOTP secret variable above also accepts a `_FILE` form (`SLC_PASSWORD_FILE`, `SLC_{KEY}_PASSWORD_FILE`, `SLC_TOTP_SECRET_FILE`, ...) that reads the value from the first line of a file, for Docker and Kubernetes secrets. Set one form, not both. Used by the `env` and `percepxion` providers. |
 | `SLC_KNOWN_DEVICE_IDS` | unset | `env` and `command` providers. Comma-separated allow-list of device_ids. When set, rejects any device_id not in this list before attempting the default-credential fallback. Opt-in; leave unset for the default single-device lab workflow below. |
@@ -146,12 +150,16 @@ In read-only mode `apply_config_commands` isn't available, so CLI `show` command
 | Network | `get_network_interfaces` | |
 | Ports & Connections | `get_slc_ports`, `get_slc_port`, `get_connections`, `get_managed_devices`, `get_managed_device`, `get_cellular_status` | |
 | Firmware | `get_firmware_version`, `get_firmware_update_status`, `check_firmware_updates`, `get_firmware_bootbank`, `get_firmware_log` | `set_firmware_bootbank`, `firmware_update` |
-| Config Management | `export_config_commands`, `export_config_for_edit` | `save_config`, `apply_config_commands`, `restore_config_baseline`, `factory_reset` |
+| Config Management | `export_config_commands`, `export_config_for_edit`, `run_show_command` | `save_config`, `apply_config_commands`, `restore_config_baseline`, `factory_reset` |
 | Users | `get_sysadmin_user` | `update_sysadmin_user` |
 | Percepxion Client | `get_px_status` | `start_px_client`, `stop_px_client`, `restart_px_client` |
 | Admin | | `configure_provider` |
 
-22 read tools, 15 write tools. `export_config_for_edit` and `get_px_status` use `POST` on the device API but only return data, so they're read tools.
+23 read tools, 15 write tools. `export_config_for_edit` and `get_px_status` use `POST` on the device API but only return data, so they're read tools.
+
+### SSH fallback for CLI-only status
+
+Current SLC firmware runs only configuration commands through the API, so some status exists only as CLI output. `get_px_status`, `restart_px_client` (to confirm the client stopped) and `run_show_command` read it over SSH, using the device's API credentials. Only `show` commands run this way: the tools send fixed commands, and `run_show_command` accepts one validated `show` command that also passes the CLI policy. Host keys are checked: by default the device's key must already be in `SLC_SSH_KNOWN_HOSTS` (add it with `ssh-keyscan` after checking the fingerprint the error shows); `SLC_SSH_HOST_KEY_POLICY=tofu` saves it on first use instead. A factory reset gives the device new host keys, so remove its old entry (`ssh-keygen -R <address> -f <file>`) afterward. Output paging must be off for the account (the factory default); the tools refuse a session that pages. Accounts that need a second factor over SSH aren't supported.
 
 ## CLI Policy
 
@@ -279,6 +287,7 @@ When both servers are configured: prefer `apply_config_commands` for a directly-
 |---|---|
 | `save_config(device_id, confirm=True)` | Save running config to non-volatile storage |
 | `export_config_commands(device_id)` | Export config as replayable CLI commands |
+| `run_show_command(device_id, command)` | Run one read-only `show` command on the device CLI over SSH and return its output (`data.output`). For status the API doesn't expose |
 | `apply_config_commands(device_id, commands, confirm=True)` | Apply CLI configuration commands in one batch and return their output. Write commands need `SLC_CLI_WRITE_ENABLED=true`. A batch the device rejects returns the lines outside its allowlist in `unsupported_commands` |
 | `restore_config_baseline(device_id, confirm=True)` | Restore saved baseline config |
 | `export_config_for_edit(device_id)` | Export full config blob for editing |
@@ -297,10 +306,10 @@ Tools for managing the Percepxion cloud client running on the SLC device. Status
 
 | Tool | Description |
 |---|---|
-| `get_px_status(device_id)` | Percepxion client status: enable state, connection, server URL, last heartbeat. Current SLC firmware doesn't run `show` through the API; there it returns an `INVALID_COMMAND` error pointing to the device CLI or Percepxion |
+| `get_px_status(device_id)` | Percepxion client status: enable state, connection, server URL, last heartbeat, as `data.message` text plus `data.parsed` fields (`client_status`, `running`, `registered_to`, `server_version`, `registered_at`, `messaging_connected_at`, `status_sent_at`). Read through the API where the firmware runs `show` commands, otherwise over SSH (`data.source`) |
 | `start_px_client(device_id, confirm=True)` | Enable the Percepxion client (registers with cloud in ~30s) |
 | `stop_px_client(device_id, confirm=True)` | Disable the Percepxion client (shutdown takes 60-120s) |
-| `restart_px_client(device_id, confirm=True, timeout_seconds=120)` | Disable, wait for the client to stop, then enable. Polls `show px status` where the firmware allows it, otherwise waits `timeout_seconds` and returns `stop_confirmed: false`. Always sends enable once it has sent disable |
+| `restart_px_client(device_id, confirm=True, timeout_seconds=120)` | Disable, wait for the client to stop, then enable. Polls `show px status` through the API or over SSH (`status_source`); if neither works it waits `timeout_seconds` and returns `stop_confirmed: false`. Always sends enable once it has sent disable |
 
 ### Admin
 
@@ -357,4 +366,4 @@ cd /path/to/slc-mcp-server
 python3 -m pytest tests/ -v
 ```
 
-The test suite covers all 37 tools (33 for the SLC 9000 REST API plus 4 for the Percepxion client), including confirm guards, 2FA challenge flows, error body parsing, and new HTTP methods (PUT, DELETE, PATCH). No live device is required; tests use mocked HTTP responses.
+The test suite covers all 38 tools (33 for the SLC 9000 REST API, 4 for the Percepxion client and 1 CLI read over SSH), including confirm guards, 2FA challenge flows, error body parsing, and new HTTP methods (PUT, DELETE, PATCH). No live device is required; tests use mocked HTTP responses.

@@ -81,7 +81,7 @@ def test_credential_error_returns_err():
 def test_tool_count():
     from pathlib import Path
     source = Path(server.__file__).read_text()
-    assert source.count("@read_tool\ndef ") + source.count("@write_tool\ndef ") == 37
+    assert source.count("@read_tool\ndef ") + source.count("@write_tool\ndef ") == 38
 
 
 # ---------------------------------------------------------------------------
@@ -336,13 +336,96 @@ def test_get_px_status_returns_output_where_show_runs():
     mock_batch.assert_called_once_with("d1", ["show px status"])
 
 
-def test_get_px_status_clear_error_where_show_is_rejected():
-    with patch.object(server, "_batch", return_value=dict(_REJECTED)):
+def test_get_px_status_clear_error_where_show_is_rejected_and_ssh_fails():
+    with patch.object(server, "_batch", return_value=dict(_REJECTED)), \
+            patch.object(server, "_open_cli", side_effect=server.ssh_cli.SSHCLIError("host key unknown.")):
         result = server.get_px_status("d1")
     assert result["ok"] is False
-    assert result["code"] == "INVALID_COMMAND"
+    assert result["code"] == "SSH_FAILED"
+    assert "host key unknown." in result["error"]
     assert "show px status" in result["error"]
     assert "Percepxion" in result["error"]
+
+
+class _FakeCli:
+    """Stands in for ssh_cli.SlcCli: replies from a list, records commands."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.sent = []
+        self.closed = False
+
+    def run(self, command, timeout=None):
+        self.sent.append(command)
+        reply = self.replies.pop(0) if self.replies else ""
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    def close(self):
+        self.closed = True
+
+
+_PX_OUT = (
+    "Status of Client: running (registered to cloud: percepxion.ai)\n"
+    "Server: version: 6.14.0\nproduct type: cloud\n"
+    "Registered at: 12/12/26 22:46\nMessaging connected at: 12/12/26 22:51\n"
+    "Status sent at: 12/12/26 23:10"
+)
+
+
+def test_get_px_status_falls_back_to_ssh():
+    cli = _FakeCli([_PX_OUT])
+    with patch.object(server, "_batch", return_value=dict(_REJECTED)), \
+            patch.object(server, "_open_cli", return_value=cli):
+        result = server.get_px_status("d1")
+    assert result["ok"] is True
+    assert result["data"]["source"] == "ssh"
+    assert result["data"]["message"] == [_PX_OUT]
+    parsed = result["data"]["parsed"]
+    assert parsed["client_status"] == "running"
+    assert parsed["running"] is True
+    assert parsed["registered_to"] == "percepxion.ai"
+    assert parsed["server_version"] == "6.14.0"
+    assert parsed["status_sent_at"] == "12/12/26 23:10"
+    assert cli.sent == ["show px status"] and cli.closed
+
+
+def test_get_px_status_api_result_gets_parsed_fields():
+    ok = {"ok": True, "data": {"message": [_PX_OUT]}}
+    with patch.object(server, "_batch", return_value=ok):
+        result = server.get_px_status("d1")
+    assert result["data"]["source"] == "api"
+    assert result["data"]["parsed"]["running"] is True
+
+
+def test_run_show_command_validates_before_connecting():
+    with patch.object(server, "_open_cli") as open_cli:
+        for bad in ("admin reboot", "show px status; admin reboot", "show px\nadmin reboot",
+                    "show $(id)", "show", ""):
+            result = server.run_show_command("d1", bad)
+            assert result["ok"] is False, bad
+    open_cli.assert_not_called()
+
+
+def test_run_show_command_respects_cli_policy(monkeypatch):
+    monkeypatch.setenv("SLC_CLI_PERMIT_COMMANDS", "show cli")
+    with patch.object(server, "_open_cli") as open_cli:
+        result = server.run_show_command("d1", "show px status")
+    assert result["ok"] is False
+    open_cli.assert_not_called()
+
+
+def test_run_show_command_returns_output_and_cli_errors():
+    cli = _FakeCli(["SCS Commands: disabled"])
+    with patch.object(server, "_open_cli", return_value=cli):
+        ok = server.run_show_command("d1", "  show   cli ")
+    assert ok["data"] == {"command": "show cli", "output": "SCS Commands: disabled", "source": "ssh"}
+    cli = _FakeCli(["Unknown parameter: 'nosuch'"])
+    with patch.object(server, "_open_cli", return_value=cli):
+        bad = server.run_show_command("d1", "show nosuch")
+    assert bad["ok"] is False and bad["code"] == "CLI_ERROR"
+    assert cli.closed
 
 
 def test_apply_config_commands_rejected_batch_lists_unsupported_lines():
@@ -372,12 +455,53 @@ def test_restart_px_client_without_status_waits_then_enables(monkeypatch):
             return dict(_REJECTED)
         return {"ok": True, "data": {"status": 200, "code": "SUCCESS", "message": [""]}}
 
-    result, slept = _restart(monkeypatch, batch)
+    with patch.object(server, "_open_cli", side_effect=server.ssh_cli.SSHCLIError("SSH refused.")):
+        result, slept = _restart(monkeypatch, batch)
     assert sent == ["show px status", "set px client disable", "set px client enable"]
     assert slept == [90]
     assert result["ok"] is True
     assert result["stop_confirmed"] is False
+    assert result["status_source"] == "none"
     assert "waited 90s" in result["note"]
+    assert "SSH refused." in result["note"]
+
+
+def test_restart_px_client_polls_over_ssh_when_api_cannot(monkeypatch):
+    sent: list[str] = []
+
+    def batch(device_id, commands):
+        sent.append(commands[0])
+        if commands == ["show px status"]:
+            return dict(_REJECTED)
+        return {"ok": True, "data": {}}
+
+    cli = _FakeCli(["Status of Client: running", "Status of Client: running",
+                    "Status of Client: not running"])
+    with patch.object(server, "_open_cli", return_value=cli):
+        result, slept = _restart(monkeypatch, batch)
+    assert sent == ["show px status", "set px client disable", "set px client enable"]
+    assert cli.sent == ["show px status"] * 3
+    assert slept == [5, 5]
+    assert result["stop_confirmed"] is True
+    assert result["status_source"] == "ssh"
+    assert cli.closed
+
+
+def test_restart_px_client_ssh_poll_failure_still_enables(monkeypatch):
+    sent: list[str] = []
+
+    def batch(device_id, commands):
+        sent.append(commands[0])
+        if commands == ["show px status"]:
+            return dict(_REJECTED)
+        return {"ok": True, "data": {}}
+
+    cli = _FakeCli(["Status of Client: running", server.ssh_cli.SSHCLIError("dropped")])
+    with patch.object(server, "_open_cli", return_value=cli):
+        result, _ = _restart(monkeypatch, batch)
+    assert sent[-1] == "set px client enable"
+    assert result["ok"] is False
+    assert "status poll failed" in result["error"]
 
 
 def test_restart_px_client_probe_failure_touches_nothing(monkeypatch):
