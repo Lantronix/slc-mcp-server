@@ -92,24 +92,46 @@ def _fingerprint(key) -> str:
     return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
 
 
+def _has_saved_key(client, hostname) -> bool:
+    """True if the known_hosts file holds any key for hostname, of any type.
+
+    paramiko calls missing_host_key when it has no saved key of the type the server
+    offers. A host with a saved key of another type must still count as known, or a
+    server offering a new key type would get past the check.
+    """
+    return bool(client.get_host_keys().lookup(hostname))
+
+
 class _StrictPolicy:
     """Reject an unknown host key, keeping it so the error can show its fingerprint."""
 
     def __init__(self):
         self.seen = None
+        self.other_type_saved = False
 
     def missing_host_key(self, client, hostname, key):
         self.seen = key
+        if _has_saved_key(client, hostname):
+            self.other_type_saved = True
+            raise SSHCLIError("__changed_host_key__")
         raise SSHCLIError("__unknown_host_key__")
 
 
 class _TofuPolicy:
-    """Save an unknown host key to the known_hosts file and accept it."""
+    """Save an unknown host key to the known_hosts file and accept it.
+
+    Only for a host with no saved key at all: a host already known by a key of
+    another type is refused like a changed key.
+    """
 
     def __init__(self, path: Path):
         self.path = path
+        self.seen = None
 
     def missing_host_key(self, client, hostname, key):
+        self.seen = key
+        if _has_saved_key(client, hostname):
+            raise SSHCLIError("__changed_host_key__")
         client.get_host_keys().add(hostname, key.get_name(), key)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.path, "a", encoding="utf-8") as fh:
@@ -160,6 +182,15 @@ class SlcCli:
             )
         except SSHCLIError as exc:
             client.close()
+            if str(exc) == "__changed_host_key__":
+                fp = _fingerprint(policy.seen) if getattr(policy, "seen", None) else "unknown"
+                raise SSHCLIError(
+                    f"{self.host} offered an SSH host key ({fp}) of a type not saved for it in "
+                    f"{path}, while a key of another type is saved, so the connection was refused. "
+                    "A factory reset makes the device generate new keys. If that's what happened, "
+                    f"remove the old entry (ssh-keygen -R {self._host_key_name()} -f {path}) and "
+                    "connect again; otherwise treat it as a possible interception."
+                ) from None
             if str(exc) == "__unknown_host_key__":
                 fp = _fingerprint(policy.seen) if getattr(policy, "seen", None) else "unknown"
                 raise SSHCLIError(

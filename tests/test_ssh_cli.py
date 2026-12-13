@@ -123,6 +123,7 @@ def test_strict_unknown_host_key_names_the_fingerprint(monkeypatch, tmp_path):
     key = MagicMock()
     key.asbytes.return_value = b"key-bytes"
     client = MagicMock()
+    client.get_host_keys.return_value = ssh_cli.paramiko.HostKeys()
 
     def connect(*a, **k):
         policy = client.set_missing_host_key_policy.call_args.args[0]
@@ -146,6 +147,7 @@ def test_tofu_saves_unknown_key(monkeypatch, tmp_path):
     key.get_name.return_value = "ssh-ed25519"
     key.get_base64.return_value = "AAAAKEY"
     client = MagicMock()
+    client.get_host_keys.return_value = ssh_cli.paramiko.HostKeys()
     policy.missing_host_key(client, "10.0.0.1", key)
     assert path.read_text() == "10.0.0.1 ssh-ed25519 AAAAKEY\n"
     assert oct(path.stat().st_mode)[-3:] == "600"
@@ -168,4 +170,43 @@ def test_auth_failure_message(monkeypatch, tmp_path):
     monkeypatch.setenv("SLC_SSH_KNOWN_HOSTS", str(tmp_path / "kh"))
     with patch.object(ssh_cli.paramiko, "SSHClient", return_value=client):
         with pytest.raises(ssh_cli.SSHCLIError, match="authentication .* failed"):
+            cli.open()
+
+
+def _client_with_saved(hostname, keytype="ecdsa-sha2-nistp256"):
+    import paramiko
+    client = MagicMock()
+    keys = paramiko.HostKeys()
+    keys.add(hostname, keytype, paramiko.ECDSAKey.generate())
+    client.get_host_keys.return_value = keys
+    return client
+
+
+def test_tofu_refuses_a_new_key_type_for_a_known_host(tmp_path):
+    path = tmp_path / "kh"
+    policy = ssh_cli._TofuPolicy(path)
+    client = _client_with_saved("10.0.0.1")
+    key = MagicMock()
+    key.get_name.return_value = "ssh-ed25519"
+    key.get_base64.return_value = "AAAANEW"
+    with pytest.raises(ssh_cli.SSHCLIError, match="__changed_host_key__"):
+        policy.missing_host_key(client, "10.0.0.1", key)
+    assert not path.exists()
+
+
+def test_strict_reports_a_new_key_type_as_changed(monkeypatch, tmp_path):
+    cli = ssh_cli.SlcCli("10.0.0.1", "admin", "pw")
+    client = _client_with_saved("10.0.0.1")
+    key = MagicMock()
+    key.asbytes.return_value = b"new-key"
+
+    def connect(*a, **k):
+        policy = client.set_missing_host_key_policy.call_args.args[0]
+        policy.missing_host_key(client, "10.0.0.1", key)
+
+    client.connect.side_effect = connect
+    monkeypatch.delenv("SLC_SSH_HOST_KEY_POLICY", raising=False)
+    monkeypatch.setenv("SLC_SSH_KNOWN_HOSTS", str(tmp_path / "kh"))
+    with patch.object(ssh_cli.paramiko, "SSHClient", return_value=client):
+        with pytest.raises(ssh_cli.SSHCLIError, match="of a type not saved"):
             cli.open()
