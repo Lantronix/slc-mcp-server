@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 
 mcp = FastMCP("slc-mcp-server")
 
-from slc_mcp import cli_policy, client, ssh_cli, write_policy
+from slc_mcp import cli_policy, client, px, ssh_cli, write_policy
 from slc_mcp.cli_policy import CLIPolicyViolation
 from slc_mcp.providers import CredentialError, get_provider
 from slc_mcp.session import SessionManager
@@ -753,14 +753,43 @@ def restore_config_baseline(device_id: str, confirm: bool = False) -> dict:
     return _call_post(device_id, "/config/baseline", {})
 
 
-@read_tool
-def export_config_for_edit(device_id: str) -> dict:
-    """Export the full device configuration blob for editing.
+def _config_edit(device_id: str, groups: list[str]) -> dict:
+    """POST /config/edit for the named groups, parsed into {"config_record": [...]}."""
+    body = {"selected_config_groups": [{"name": g} for g in groups]}
+    result = _call_post(device_id, "/config/edit", body)
+    if not result["ok"]:
+        return result
+    try:
+        data = px.parse_config_edit(result.get("data"))
+    except ValueError as exc:
+        return client._err(str(exc), code="PARSE_ERROR")
+    return client._ok(data)
 
-    Returns the raw configuration structure. Edit the returned blob and apply
-    changes via apply_config_commands or the device web UI.
+
+@read_tool
+def export_config_for_edit(device_id: str, groups: list[str] | None = None) -> dict:
+    """Export configuration records with their current values and valid ranges.
+
+    Each record groups the editable fields for one settings page (for example
+    etheth, servssh, snmp, consoleflow for Percepxion). Each field carries its
+    value, type, label and allowed values or range.
+
+    With no groups, returns an index of record names and labels (data.groups), which
+    is small; pass the names you need in groups. groups=["ALLGROUPS"] returns every
+    record, which runs to hundreds of kilobytes. Field values that look like
+    passwords, secrets or keys are redacted. Apply changes with apply_config_commands.
     """
-    return _call_post(device_id, "/config/edit", {})
+    names = list(groups or [])
+    bad = [g for g in names if not px.valid_group_name(g)]
+    if bad:
+        return client._err(f"Invalid config group name(s): {', '.join(bad)}")
+    result = _config_edit(device_id, names or [px.CONFIG_GROUP_ALL])
+    if not result["ok"]:
+        return result
+    records = result["data"]["config_record"]
+    if not names:
+        return client._ok({"groups": px.group_index(records)})
+    return client._ok({"config_record": px.redact_records(records)})
 
 
 @write_tool
@@ -845,6 +874,156 @@ def get_px_status(device_id: str) -> dict:
         result["data"]["parsed"] = ssh_cli.parse_px_status(text)
         result["data"]["source"] = "api"
     return result
+
+
+def _px_show(device_id: str, command: str) -> dict:
+    """A 'show px ...' command through the API batch, or over SSH where the batch
+    refuses show commands. Returns data.output and data.source."""
+    result = _batch(device_id, [command])
+    if _batch_rejected(result):
+        return _cli_show(device_id, command)
+    if not result["ok"]:
+        return result
+    messages = (result.get("data") or {}).get("message", [])
+    text = "\n".join(messages) if isinstance(messages, list) else str(messages)
+    return client._ok({"command": command, "output": text, "source": "api"})
+
+
+def _px_settings(device_id: str) -> dict:
+    result = _config_edit(device_id, [px.PX_CONFIG_GROUP])
+    if not result["ok"]:
+        return result
+    for record in result["data"]["config_record"]:
+        if record.get("name") == px.PX_CONFIG_GROUP:
+            return client._ok(px.px_settings(record))
+    return client._err("The device returned no Percepxion settings record.", code="PARSE_ERROR")
+
+
+@read_tool
+def get_px_settings(device_id: str) -> dict:
+    """Read the Percepxion client settings on the device, as structured fields.
+
+    Returns connect_to ("cloud" or "onpremise"), the active server block and both the
+    cloud and onpremise blocks (host, port, https, validate_certificates, messaging),
+    device_id, serial_number, device_name, device_description,
+    configuration_version, the status and firmware/config check intervals, the
+    update, reboot, remote-connection and audit-log flags, the Web Terminal
+    timeouts, and proxy settings without the password. Reads the REST API only.
+
+    Whether the client is running isn't included: read it with get_px_status.
+    """
+    return _px_settings(device_id)
+
+
+@read_tool
+def test_px_connection(device_id: str) -> dict:
+    """Test the device's connection to its active Percepxion registration host.
+
+    Runs 'show px connecttest' on the device (through the API, or over SSH where the
+    API refuses show commands) and returns data.parsed: target, dns_resolved,
+    addresses, tcp_connected, tls_version, certificate_subject,
+    certificate_expires, http_status, proxy_used, reachable and error, plus the raw
+    output in data.output. Any HTTP answer, 404 included, means the host is
+    reachable.
+
+    The device runs this test without checking the server certificate, so it can't
+    show a certificate validation failure (certificate_validation_tested is false).
+    """
+    result = _px_show(device_id, "show px connecttest")
+    if not result["ok"]:
+        return result
+    result["data"]["parsed"] = px.parse_connecttest(result["data"]["output"])
+    return result
+
+
+_PX_MODES = ("cloud", "onpremise")
+_HOSTNAME = re.compile(r"^(https?://)?[A-Za-z0-9.-]{1,253}(:\d{1,5})?/?$")
+
+
+@read_tool
+def check_px_enrollment(
+    device_id: str,
+    expected_mode: str | None = None,
+    expected_host: str | None = None,
+    run_connection_test: bool | None = None,
+) -> dict:
+    """Diagnose why a device isn't managed in Percepxion, and say where the fix lives.
+
+    Use it when the Percepxion MCP server can't find a device, shows it Down, or
+    shows it in no organization. Reads the client settings, the client status and,
+    when the client isn't registered (or run_connection_test is true), the
+    connection test. Optionally checks the unit against the instance it should use:
+    expected_mode ("cloud" or "onpremise") and expected_host (the registration
+    host, e.g. api.percepxion.ai).
+
+    Returns data.verdict, one of HEALTHY, NO_DEVICE_ID, WRONG_INSTANCE,
+    CLIENT_NOT_RUNNING, UNREACHABLE, NOT_REGISTERED, NO_TENANT or NOT_CONNECTED;
+    data.fix_on ("slc", "percepxion", "lpm" or null); data.next_step; the
+    settings, status and test results it used; and data.import_payload (device_id,
+    serial_num, device_name, device_description), ready for the Percepxion MCP
+    server's import_and_assign_devices. On-premises, assign the device to its
+    organization before it registers, or it comes up without one.
+
+    Read-only: it changes nothing on the device.
+    """
+    if expected_mode is not None and expected_mode not in _PX_MODES:
+        return client._err("expected_mode must be 'cloud' or 'onpremise'.")
+    if expected_host is not None and not _HOSTNAME.match(expected_host.strip()):
+        return client._err("expected_host must be a host name, e.g. api.percepxion.ai.")
+
+    settings_result = _px_settings(device_id)
+    if not settings_result["ok"]:
+        return settings_result
+    settings = settings_result["data"]
+
+    status_result = get_px_status(device_id)
+    if not status_result["ok"]:
+        return status_result
+    status = status_result["data"].get("parsed") or {}
+
+    run_test = run_connection_test
+    if run_test is None:
+        run_test = bool(status.get("running")) and not status.get("registered")
+    connecttest = None
+    connecttest_error = None
+    if run_test:
+        test_result = test_px_connection(device_id)
+        if test_result["ok"]:
+            connecttest = test_result["data"]["parsed"]
+        else:
+            connecttest_error = test_result.get("error")
+
+    verdict = px.enrollment_verdict(
+        settings, status, connecttest,
+        expected_mode=expected_mode, expected_host=expected_host,
+    )
+    data = {
+        **verdict,
+        "connect_to": settings.get("connect_to"),
+        "active_server": settings.get("active"),
+        "status": {
+            k: status.get(k)
+            for k in (
+                "running", "registered", "registered_mode", "registered_to",
+                "tenant_assigned", "web_control_running", "registered_at",
+                "messaging_connected_at", "status_sent_at", "server_version",
+                "errors",
+            )
+            if k in status
+        },
+        "status_source": status_result["data"].get("source"),
+        "import_payload": {
+            "device_id": settings.get("device_id"),
+            "serial_num": settings.get("serial_number"),
+            "device_name": settings.get("device_name"),
+            "device_description": settings.get("device_description"),
+        },
+    }
+    if connecttest is not None:
+        data["connection_test"] = connecttest
+    if connecttest_error:
+        data["connection_test_error"] = connecttest_error
+    return client._ok(data)
 
 
 @read_tool

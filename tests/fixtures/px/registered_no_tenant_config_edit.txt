@@ -1,0 +1,319 @@
+"config_record": [
+{
+"name": "consoleflow",
+"record_name": "Percepxion Settings",
+"record_description": "Percepxion Client Configuration",
+"record_category": "Services",
+"record_subcategory": "Percepxion",
+"record_section": "Percepxion Settings",
+"field": [
+{
+"name": "consoleflow_client",
+"record_name": "Percepxion Client",
+"record_description": "Disabling the client or changing the client connection settings may cause the device to lose connectivity with Percepxion",
+"record_type": "string",
+"record_ui_control": "label",
+"value": "Enabled"
+},
+{
+"name": "consoleflow_statusint",
+"record_name": "Interval between status updates in Minutes",
+"record_type": "integer",
+"record_range_minimum": 1,
+"record_range_maximum": 60,
+"record_ui_control": "text",
+"value": "2"
+},
+{
+"name": "consoleflow_fwcfgint",
+"record_name": "Interval between FW and Config checks in Hours",
+"record_type": "integer",
+"record_range_minimum": 1,
+"record_range_maximum": 72,
+"record_ui_control": "text",
+"value": "24"
+},
+{
+"name": "consoleflow_fwupdate",
+"record_name": "Firmware Updates via Percepxion",
+"record_type": "string",
+"record_length": 7,
+"record_possible_values": [
+"Enable",
+"Disable"
+],
+"record_ui_control": "checkbox_excl",
+"value": "Enable"
+},
+{
+"name": "consoleflow_cfgupdate",
+"record_name": "Configuration Updates via Percepxion",
+"record_description": "Configuration Updates can be enabled from the device side only",
+"record_type": "string",
+"record_length": 7,
+"record_possible_values": [
+"Enable",
+"Disable"
+],
+"record_ui_control": "checkbox_excl",
+"value": "Enable"
+},
+{
+"name": "consoleflow_reboot",
+"record_name": "Reboot after Firmware Update",
+"record_type": "string",
+"record_length": 7,
+"record_possible_values": [
+"Enable",
+"Disable"
+],
+"record_ui_control": "checkbox_excl",
+"value": "Disable"
+},
+{
+"name": "consoleflow_remoteconn",
+"record_name": "Allow Remote Connections",
+"record_type": "string",
+"record_length": 7,
+"record_possible_values": [
+"Enable",
+"Disable"
+],
+"record_ui_control": "checkbox_excl",
+"value": "Enable"
+},
+{
+"name": "consoleflow_auditmsg",
+"record_name": "Audit Log Messages",
+"record_type": "string",
+"record_length": 7,
+"record_possible_values": [
+"Enable",
+"Disable"
+],
+"record_ui_control": "checkbox_excl",
+"value": "Enable"
+},
+{
+"name": "device_name",
+"record_name": "Device Name",
+"record_type": "string",
+"record_length": 32,
+"record_validation": "^[a-zA-Z0-9_-]+$",
+"record_ui_control": "text",
+"value": "SLC9000_0001"
+},
+{
+"name": "device_description",
+"record_name": "Device Description",
+"record_type": "string",
+"record_length": 80,
+"record_validation": "^[a-zA-Z0-9_;: \\.-]+$",
+"record_ui_control": "text",
+"value": "SLC9000 Advanced Console Manager"
+},
+{
+"name": "consoleflow_devid",
+"record_name": "Device ID",
+"record_type": "string",
+"record_ui_control": "label",
+"value": "00204A0000000000000000000000TEST"
+},
+{
+"name": "consoleflow_sn",
+"record_name": "S/N",
+"record_type": "string",
+"record_ui_control": "label",
+"value": "0080A3000001"
+},
+{
+"name": "consoleflow_configversion",
+"record_name": "Configuration Version",
+"record_description": "Percepxion users can assign a user defined configuration version to a configuration that is pushed to a device",
+"record_type": "string",
+"record_ui_control": "label",
+"value": "<Not Set>"
+},
+{
+"name": "consoleflow_clitimeout",
+"record_name": "Remote Access CLI Timeout in Seconds",
+"record_type": "integer",
+"record_range_minimum": 1,
+"record_range_maximum": 1800,
+"record_ui_control": "text",
+"value": "600"
+},
+{
+"name": "consoleflow_dptimeout",
+"record_name": "Remote Access Device Port Timeout in Seconds",
+"record_type": "integer",
+"record_range_minimum": 1,
+"record_range_maximum": 1800,
+"record_ui_control": "text",
+"value": "600"
+},
+{
+"name": "consoleflow_connect",
+"record_name": "Connect to",
+"record_type": "string",
+"record_possible_values": [
+"Cloud",
+"On-Premise" 
+],
+"record_length": 10,
+"record_ui_control": "radio",
+"value": "Cloud"
+},
+{
+"name": "consoleflow_clreghost",
+"record_name": "Cloud: Registration Host",
+"record_type": "string",
+"record_length": 64,
+"record_validation": "^$|^([0-9]{1,3})\\.([0-9]{1,3})\\.([0-9]{1,3})\\.([0-9]{1,3})$|^(([a-zA-Z0-9][a-zA-Z0-9_\\-]+)\\.)+([a-zA-Z]{2,6})$|^([0-9a-fA-F]{0,4})\\:(([0-9a-fA-F]{0,4}\\:){0,5})([0-9a-fA-F]{0,4})\\:([0-9a-fA-F]{1,4})$",
+"record_ui_control": "text",
+"value": "api.percepxion.ai"
+},
+{
+"name": "consoleflow_clregport",
+"record_name": "Cloud: Registration Port",
+"record_type": "integer",
+"record_range_minimum": 1,
+"record_range_maximum": 65535,
+"record_ui_control": "text",
+"value": "443"
+},
+{
+"name": "consoleflow_clhttps",
+"record_name": "Cloud: Use HTTPS for registration",
+"record_type": "string",
+"record_length": 7,
+"record_possible_values": [
+"Enable",
+"Disable"
+],
+"record_ui_control": "checkbox_excl",
+"value": "Enable"
+},
+{
+"name": "consoleflow_clcert",
+"record_name": "Cloud: Validate certificate with HTTPS",
+"record_type": "string",
+"record_length": 7,
+"record_possible_values": [
+"Enable",
+"Disable"
+],
+"record_ui_control": "checkbox_excl",
+"value": "Enable"
+},
+{
+"name": "consoleflow_clmqtt",
+"record_name": "Cloud: Messaging Services",
+"record_type": "string",
+"record_length": 7,
+"record_possible_values": [
+"Enable",
+"Disable"
+],
+"record_ui_control": "checkbox_excl",
+"value": "Enable"
+},
+{
+"name": "consoleflow_opreghost",
+"record_name": "On-Premise: Registration Host",
+"record_type": "string",
+"record_length": 64,
+"record_validation": "^$|^([0-9]{1,3})\\.([0-9]{1,3})\\.([0-9]{1,3})\\.([0-9]{1,3})$|^(([a-zA-Z0-9][a-zA-Z0-9_\\-]+)\\.)+([a-zA-Z]{2,6})$|^([0-9a-fA-F]{0,4})\\:(([0-9a-fA-F]{0,4}\\:){0,5})([0-9a-fA-F]{0,4})\\:([0-9a-fA-F]{1,4})$",
+"record_ui_control": "text",
+"value": "px.example.com"
+},
+{
+"name": "consoleflow_opregport",
+"record_name": "On-Premise: Registration Port",
+"record_type": "integer",
+"record_range_minimum": 1,
+"record_range_maximum": 65535,
+"record_ui_control": "text",
+"value": "443"
+},
+{
+"name": "consoleflow_ophttps",
+"record_name": "On-Premise: Use HTTPS for registration",
+"record_type": "string",
+"record_length": 7,
+"record_possible_values": [
+"Enable",
+"Disable"
+],
+"record_ui_control": "checkbox_excl",
+"value": "Enable"
+},
+{
+"name": "consoleflow_opcert",
+"record_name": "On-Premise: Validate certificate with HTTPS",
+"record_type": "string",
+"record_length": 7,
+"record_possible_values": [
+"Enable",
+"Disable"
+],
+"record_ui_control": "checkbox_excl",
+"value": "Disable"
+},
+{
+"name": "consoleflow_opmqtt",
+"record_name": "On-Premise: Messaging Services",
+"record_type": "string",
+"record_length": 7,
+"record_possible_values": [
+"Enable",
+"Disable"
+],
+"record_ui_control": "checkbox_excl",
+"value": "Enable"
+},
+{
+"name": "consoleflow_useproxy",
+"record_name": "Use Proxy",
+"record_type": "string",
+"record_ui_control": "label",
+"value": "Disabled"
+},
+{
+"name": "consoleflow_proxytype",
+"record_name": "Proxy Type",
+"record_type": "string",
+"record_ui_control": "label",
+"value": "SOCKS5"
+},
+{
+"name": "consoleflow_proxyhost",
+"record_name": "Proxy Host",
+"record_type": "string",
+"record_ui_control": "label",
+"value": ""
+},
+{
+"name": "consoleflow_proxyport",
+"record_name": "Proxy Port",
+"record_type": "string",
+"record_ui_control": "label",
+"value": "8080"
+},
+{
+"name": "consoleflow_proxylogin",
+"record_name": "Proxy Username",
+"record_type": "string",
+"record_ui_control": "label",
+"value": ""
+},
+{
+"name": "consoleflow_proxypassword",
+"record_name": "Proxy Password",
+"record_type": "string",
+"record_ui_control": "label",
+"value": ""
+} 
+]
+} 
+]

@@ -152,10 +152,10 @@ In read-only mode `apply_config_commands` isn't available, so CLI `show` command
 | Firmware | `get_firmware_version`, `get_firmware_update_status`, `check_firmware_updates`, `get_firmware_bootbank`, `get_firmware_log` | `set_firmware_bootbank`, `firmware_update` |
 | Config Management | `export_config_commands`, `export_config_for_edit`, `run_show_command` | `save_config`, `apply_config_commands`, `restore_config_baseline`, `factory_reset` |
 | Users | `get_sysadmin_user` | `update_sysadmin_user` |
-| Percepxion Client | `get_px_status` | `start_px_client`, `stop_px_client`, `restart_px_client` |
+| Percepxion Client | `get_px_status`, `get_px_settings`, `test_px_connection`, `check_px_enrollment` | `start_px_client`, `stop_px_client`, `restart_px_client` |
 | Admin | | `configure_provider` |
 
-23 read tools, 15 write tools. `export_config_for_edit` and `get_px_status` use `POST` on the device API but only return data, so they're read tools.
+26 read tools, 15 write tools. `export_config_for_edit`, `get_px_settings` and `get_px_status` use `POST` on the device API but only return data, so they're read tools.
 
 ### SSH fallback for CLI-only status
 
@@ -290,7 +290,7 @@ When both servers are configured: prefer `apply_config_commands` for a directly-
 | `run_show_command(device_id, command)` | Run one read-only `show` command on the device CLI over SSH and return its output (`data.output`). For status the API doesn't expose |
 | `apply_config_commands(device_id, commands, confirm=True)` | Apply CLI configuration commands in one batch and return their output. Write commands need `SLC_CLI_WRITE_ENABLED=true`. A batch the device rejects returns the lines outside its allowlist in `unsupported_commands` |
 | `restore_config_baseline(device_id, confirm=True)` | Restore saved baseline config |
-| `export_config_for_edit(device_id)` | Export full config blob for editing |
+| `export_config_for_edit(device_id, groups=None)` | Configuration records with current values, types and valid ranges. No `groups`: an index of record names. `groups=["consoleflow", ...]`: those records. `["ALLGROUPS"]`: everything (hundreds of KB). Secret-looking values are redacted |
 | `factory_reset(device_id, confirm="FACTORY RESET")` | Reset to factory defaults (irreversible) |
 
 ### Users
@@ -307,6 +307,9 @@ Tools for managing the Percepxion cloud client running on the SLC device. Status
 | Tool | Description |
 |---|---|
 | `get_px_status(device_id)` | Percepxion client status: enable state, connection, server URL, last heartbeat, as `data.message` text plus `data.parsed` fields (`client_status`, `running`, `registered_to`, `server_version`, `registered_at`, `messaging_connected_at`, `status_sent_at`). Read through the API where the firmware runs `show` commands, otherwise over SSH (`data.source`) |
+| `get_px_settings(device_id)` | Client settings as fields: `connect_to` (cloud or onpremise), the `active` server block and both `cloud` and `onpremise` blocks (host, port, https, validate_certificates, messaging), Device ID, serial number, device name, intervals, update flags, timeouts, proxy (no password). REST only |
+| `test_px_connection(device_id)` | The device's own connection test against its active registration host, parsed: `dns_resolved`, `tcp_connected`, `tls_version`, `http_status`, `reachable`, `error`. The device skips certificate checks in this test (`certificate_validation_tested: false`) |
+| `check_px_enrollment(device_id, expected_mode=None, expected_host=None, run_connection_test=None)` | Why a device isn't managed in Percepxion: `verdict` (`HEALTHY`, `NO_DEVICE_ID`, `WRONG_INSTANCE`, `CLIENT_NOT_RUNNING`, `UNREACHABLE`, `NOT_REGISTERED`, `NO_TENANT`, `NOT_CONNECTED`), `fix_on`, `next_step`, and `import_payload` for percepxion-mcp-server `import_and_assign_devices`. Read-only |
 | `start_px_client(device_id, confirm=True)` | Enable the Percepxion client (registers with cloud in ~30s) |
 | `stop_px_client(device_id, confirm=True)` | Disable the Percepxion client (shutdown takes 60-120s) |
 | `restart_px_client(device_id, confirm=True, timeout_seconds=120)` | Disable, wait for the client to stop, then enable. Polls `show px status` through the API or over SSH (`status_source`); if neither works it waits `timeout_seconds` and returns `stop_confirmed: false`. Always sends enable once it has sent disable |
@@ -366,4 +369,4 @@ cd /path/to/slc-mcp-server
 python3 -m pytest tests/ -v
 ```
 
-The test suite covers all 38 tools (33 for the SLC 9000 REST API, 4 for the Percepxion client and 1 CLI read over SSH), including confirm guards, 2FA challenge flows, error body parsing, and new HTTP methods (PUT, DELETE, PATCH). No live device is required; tests use mocked HTTP responses.
+The test suite covers all 41 tools (33 for the SLC 9000 REST API, 7 for the Percepxion client and 1 CLI read over SSH), including confirm guards, 2FA challenge flows, error body parsing, and new HTTP methods (PUT, DELETE, PATCH). No live device is required; tests use mocked HTTP responses.

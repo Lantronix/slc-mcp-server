@@ -118,7 +118,7 @@ Both paths run commands on the SLC's own CLI, never interactively on managed dev
 
 ### Config Backup, Change, Restore
 
-1. **Backup first:** `export_config_commands(device_id)` produces a replayable CLI command export; `export_config_for_edit(device_id)` exports the full config blob.
+1. **Backup first:** `export_config_commands(device_id)` produces a replayable CLI command export; `export_config_for_edit(device_id)` lists the configuration records; pass `groups=[...]` (e.g. `["consoleflow"]`) for their fields, current values and valid ranges.
 2. Apply changes: `apply_config_commands(device_id, commands=[...], confirm=True)`, write commands need `SLC_CLI_WRITE_ENABLED=true` on the server and operator confirmation. Output comes back in the same call; check it, don't assume success.
 3. Persist: `save_config(device_id, confirm=True)` writes running config to non-volatile storage.
 4. Recover: `restore_config_baseline(device_id, confirm=True)` restores the saved baseline.
@@ -143,6 +143,22 @@ The SLC runs a Percepxion cloud client; these tools manage it from the device si
 
 1. `get_px_status(device_id)`: enable state, connection, server URL, last heartbeat, with `data.parsed.running` and `registered_to` ready to read. On current SLC firmware the server reads it over SSH (`data.source: ssh`). An `SSH_FAILED` error usually means the device's host key isn't trusted yet or changed after a factory reset: report the message to the operator, don't loop.
 2. `start_px_client(device_id, confirm=True)`: registers with the cloud in roughly 30 seconds. `stop_px_client` takes 60-120 seconds to shut down. `restart_px_client(..., timeout_seconds=120)` sequences stop-wait-start and confirms the stop through the API or over SSH; if it can't read status at all it waits the full timeout and returns `stop_confirmed: false`, so confirm the reconnection with `get_px_status`. All three require `SLC_CLI_WRITE_ENABLED=true`.
+3. `get_px_settings(device_id)`: the client's settings as fields: `connect_to` (cloud or onpremise), the `active` server block and both `cloud` and `onpremise` blocks (host, port, https, validate_certificates, messaging), `device_id`, `serial_number`, `device_name`, intervals, update flags, timeouts and proxy settings (never the password). Read-only, REST only. It doesn't say whether the client runs: use `get_px_status`.
+4. `test_px_connection(device_id)`: runs the device's own connection test against the active registration host and returns `data.parsed` (`dns_resolved`, `tcp_connected`, `tls_version`, `http_status`, `reachable`, `error`). Any HTTP status, 404 included, means reachable. The device's test doesn't check the server certificate, so it can't show a certificate validation failure.
+5. `check_px_enrollment(device_id, expected_mode=None, expected_host=None)`: one verdict on why a device isn't managed in Percepxion, `fix_on` (`slc`, `percepxion`, `lpm`) and `next_step`, plus `import_payload` for the Percepxion server. Read-only.
+
+### Percepxion fallback: a device Percepxion can't manage
+
+Use this when percepxion-mcp-server can't find a device, shows it Down, or shows it in no organization, and this server can reach the device.
+
+1. `check_px_enrollment(device_id, expected_mode=..., expected_host=...)` with the instance the device should use.
+2. Act on `data.verdict`:
+   - `NO_TENANT`: the fix is in Percepxion. Pass `data.import_payload` to percepxion-mcp-server `import_and_assign_devices` with the target organization, then `restart_px_client` here.
+   - `WRONG_INSTANCE`, `CLIENT_NOT_RUNNING`, `UNREACHABLE`, `NOT_REGISTERED`, `NOT_CONNECTED`: the fix is on the device. Report `next_step` to the operator. Change settings with `apply_config_commands` (`set px connection ...` lines), after operator confirmation.
+   - `NO_DEVICE_ID`: the device needs a Device ID from Lantronix Provisioning Manager. Nothing to change here.
+   - `HEALTHY`: the device is registered and connected. If Percepxion still doesn't show it, it sits in a project or organization outside the Percepxion account's scope; search by `import_payload.device_id` with an account that sees all projects.
+3. On-premises: assign the device to its organization in Percepxion **before** pointing it at the on-premises host, or it registers without an organization.
+4. Confirm from both sides: `get_px_status` here (`registered`, `tenant_assigned`), then the device's state in Percepxion.
 
 ---
 
@@ -160,6 +176,7 @@ There is no capability overlap by design between this server and percepxion-mcp-
 | User/session management | `get_sessions`, `terminate_session` | - |
 | Reboot | `reboot_device` | `reboot_device` (fleet) |
 | Cellular status | `get_cellular_status` | - |
+| Why a device isn't in Percepxion, device-side fix | `check_px_enrollment`, `get_px_settings`, `test_px_connection` | `get_device_details`, `import_and_assign_devices` |
 | Fleet-wide ops (smart groups, templates, compliance) | - | Yes |
 | Audit logs | - | `investigate_audit_logs` |
 

@@ -21,6 +21,11 @@ def _no_real_devices(monkeypatch):
 
 FAKE_TOKEN = "fake-integration-token-xyz"
 
+FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures")
+CONFIG_EDIT_FRAGMENT = open(
+    os.path.join(FIXTURES, "px", "registered_healthy_config_edit.txt"), encoding="utf-8"
+).read()
+
 FAKE_GET_RESPONSES = {
     "/api/v2/system/status": {"status": "running", "uptime": 12345},
     "/api/v2/system/version": {"firmware": "9.7.0.0R10", "build": "12345"},
@@ -84,9 +89,10 @@ def fake_slc(httpserver: HTTPServer):
     httpserver.expect_request(
         "/api/v2/config/baseline", method="POST"
     ).respond_with_json({"status": "ok"})
+    # The device sends this body as text/plain, without its outer braces.
     httpserver.expect_request(
         "/api/v2/config/edit", method="POST"
-    ).respond_with_json({"config": {}})
+    ).respond_with_data(CONFIG_EDIT_FRAGMENT, content_type="text/plain")
     httpserver.expect_request(
         "/api/v2/config/factory_reset", method="POST"
     ).respond_with_json({"status": "ok"})
