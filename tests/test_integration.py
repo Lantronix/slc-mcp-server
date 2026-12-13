@@ -94,9 +94,12 @@ def test_save_config_without_confirm_blocked(fake_slc):
     assert "confirm=True" in result["error"]
 
 
-def test_save_config_with_confirm(fake_slc):
+def test_save_config_with_confirm(fake_slc, monkeypatch):
+    monkeypatch.setenv("SLC_CLI_WRITE_ENABLED", "true")
     with _fake_device_ctx(fake_slc):
-        result = server.save_config("testdev", confirm=True)
+        result = server.save_config(
+            "testdev", [{"name": "maintgen", "field": [{"name": "maintgen_sitetag", "value": "lab"}]}],
+            confirm=True)
     assert result["ok"] is True
     assert result["data"]["code"] == "SUCCESS"
 
@@ -223,7 +226,7 @@ def test_get_sysadmin_user(fake_slc):
 
 def test_update_sysadmin_user_with_confirm(fake_slc):
     with _fake_device_ctx(fake_slc):
-        result = server.update_sysadmin_user("testdev", allow_dialback=True, confirm=True)
+        result = server.update_sysadmin_user("testdev", new_password="new-pw", confirm=True)
     assert result["ok"] is True
 
 

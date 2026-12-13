@@ -67,6 +67,21 @@ def cli_yolo_enabled() -> bool:
     return _env_bool("SLC_CLI_YOLO", False)
 
 
+def command_lists_configured() -> bool:
+    """True when the operator limits which commands may run, and YOLO doesn't lift that.
+
+    Those lists match command text. A tool that writes settings another way can't honor
+    them, so it must refuse instead.
+    """
+    if cli_yolo_enabled():
+        return False
+    return any(
+        c.strip()
+        for var in ("SLC_CLI_DENY_COMMANDS", "SLC_CLI_PERMIT_COMMANDS")
+        for c in os.getenv(var, "").split(",")
+    )
+
+
 def check_command(
     command: str,
     *,

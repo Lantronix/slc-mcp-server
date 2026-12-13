@@ -73,10 +73,44 @@ def redact_records(records: list[dict]) -> list[dict]:
         for field in record.get("field") or []:
             f = dict(field)
             if _SECRET_FIELD.search(str(f.get("name", ""))) and "value" in f:
-                f["value"] = "<redacted>"
+                f["value"] = REDACTED
             fields.append(f)
         copy["field"] = fields
         out.append(copy)
+    return out
+
+
+REDACTED = "<redacted>"
+
+
+def save_records(records) -> list[dict]:
+    """Records for /config/save: each record's name and its fields' names and values.
+
+    Drops the labels, types and ranges that an export carries. Raises ValueError for a
+    malformed record, or for a value the export redacted, which would otherwise
+    replace the stored secret with the placeholder.
+    """
+    if not isinstance(records, list):
+        raise ValueError("config_record must be a list of records.")
+    out = []
+    for record in records:
+        name = record.get("name") if isinstance(record, dict) else None
+        if not isinstance(name, str) or not valid_group_name(name) or name == CONFIG_GROUP_ALL:
+            raise ValueError("Each record needs a valid config group name.")
+        fields = []
+        for field in record.get("field") or []:
+            if not isinstance(field, dict) or not field.get("name") or "value" not in field:
+                raise ValueError(f"Each field in {name} needs a name and a value.")
+            if field["value"] == REDACTED:
+                raise ValueError(
+                    f"{field['name']} holds a redacted value. Leave the field out to keep "
+                    "the stored one, or set a new value."
+                )
+            value = field["value"]
+            fields.append({"name": str(field["name"]), "value": "" if value is None else str(value)})
+        if not fields:
+            raise ValueError(f"The {name} record has no fields to save.")
+        out.append({"name": name, "field": fields})
     return out
 
 
