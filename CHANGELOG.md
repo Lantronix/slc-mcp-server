@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-12
+
 ### Added
 - **SSH fallback for CLI-only status.** Current SLC firmware runs only configuration commands through the API. `get_px_status` now reads `show px status` over SSH there and returns parsed fields (`client_status`, `running`, `registered_to`, `server_version`, `registered_at`, `messaging_connected_at`, `status_sent_at`) alongside the text, with `data.source` saying which path answered. `restart_px_client` confirms the stop over SSH instead of waiting blind (`status_source`).
 - **`run_show_command`**: runs one read-only `show` command on the device CLI over SSH. The command must be a single `show ...` line of plain characters and pass the CLI policy; it's refused before connecting otherwise.
