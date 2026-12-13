@@ -45,6 +45,7 @@ EXPECTED_WRITE_TOOLS = {
 }
 
 EXPECTED_READ_TOOLS = {
+    "run_show_command",
     "get_sessions",
     "get_session",
     "get_system_status",
@@ -149,7 +150,7 @@ def test_classification_is_complete():
 
 def test_default_tool_list_is_unchanged():
     names = [t.name for t in _run(server.mcp.list_tools())]
-    assert len(names) == 37
+    assert len(names) == 38
     assert set(names) == EXPECTED_READ_TOOLS | EXPECTED_WRITE_TOOLS
 
 
@@ -341,7 +342,7 @@ def test_read_only_start_registers_no_write_tool_and_refuses_by_name(tmp_path, p
     assert result["cli_write_enabled"] is False
 
 
-def test_default_start_in_fresh_interpreter_lists_all_37(tmp_path):
+def test_default_start_in_fresh_interpreter_lists_all_38(tmp_path):
     result = _probe(tmp_path)
     assert set(result["tools"]) == EXPECTED_READ_TOOLS | EXPECTED_WRITE_TOOLS
 

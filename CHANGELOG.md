@@ -2,10 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+- **SSH fallback for CLI-only status.** Current SLC firmware runs only configuration commands through the API. `get_px_status` now reads `show px status` over SSH there and returns parsed fields (`client_status`, `running`, `registered_to`, `server_version`, `registered_at`, `messaging_connected_at`, `status_sent_at`) alongside the text, with `data.source` saying which path answered. `restart_px_client` confirms the stop over SSH instead of waiting blind (`status_source`).
+- **`run_show_command`**: runs one read-only `show` command on the device CLI over SSH. The command must be a single `show ...` line of plain characters and pass the CLI policy; it's refused before connecting otherwise.
+- SSH uses the device's API credentials and checks host keys: `SLC_SSH_HOST_KEY_POLICY=strict` (default, the key must already be in `SLC_SSH_KNOWN_HOSTS`, `~/.ssh/known_hosts` by default) or `tofu` (save on first use, refuse a changed key). The errors name the fingerprint and the command to trust or forget a key. `SLC_SSH_PORT` and `SLC_SSH_TIMEOUT` set the port and timeout. Sessions that page output are refused. New dependency: paramiko 5.
+
 ### Fixed
 - **Requests that hung until the timeout.** On some SLC firmware the API routes that read a request body (`/config/batch`, `/system/identity`, `/network/interfaces`) receive only the first part of a request whose headers and body arrive in separate writes, and never answer. `apply_config_commands`, `get_px_status`, the Percepxion client tools and `update_system_identity` timed out there. POST, PUT and PATCH requests, and the login, now go out in a single write.
 - **Errors reported as success.** The SLC API can answer HTTP 200 with an error in the body (`{"status": 400, "code": ..., "message": [...]}`). Those responses are now errors, with the device's message and its `code`.
-- `get_px_status` on firmware that doesn't run `show` through the API returns an `INVALID_COMMAND` error that says where to read the status instead.
 - `restart_px_client` no longer leaves the Percepxion client disabled. It checks first that the device answers, always sends enable once it has sent disable (also after a failed status poll or a timeout), and on firmware that can't report the client status waits `timeout_seconds` and returns `stop_confirmed: false`.
 - `apply_config_commands`: a batch the device rejects returns the lines outside its allowlist in `unsupported_commands`. The documentation no longer says `show` and `diag` always run: current SLC firmware runs only `set` and a few `admin` and `connect global` commands in a batch.
 - `firmware_update` sent only `preserveconfig`, which the device rejects. It now takes `file_url` and `key` (the 32-character checksum published with the firmware file), plus optional `reboot_after_update` and `description`, and sends them as a JSON body, which the device accepts (the documented multipart form needs a browser `Referer` header).
