@@ -839,6 +839,19 @@ def test_review_validates_action_and_port(monkeypatch):
     open_cli.assert_not_called()
 
 
+@pytest.mark.parametrize("var, value", [
+    ("SLC_CLI_DENY_COMMANDS", "set deviceport"),
+    ("SLC_CLI_PERMIT_COMMANDS", "set network"),
+])
+def test_review_follows_the_command_lists(cli_writes, monkeypatch, var, value):
+    monkeypatch.setenv(var, value)
+    with patch.object(server, "_open_cli") as open_cli:
+        result = server.review_port_discovery("d1", port=3, action="accept", confirm=True)
+    assert result["ok"] is False
+    assert var in result["error"]
+    open_cli.assert_not_called()
+
+
 def test_review_accepts_a_swapped_device(monkeypatch, caplog):
     cli = _ReviewCli(_SWAP_Q, "accept", {
         "a": "Accepting new device Cisco IOS on port 3...\nDevice Port 3 new device has been accepted.",

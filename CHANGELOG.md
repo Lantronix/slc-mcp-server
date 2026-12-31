@@ -5,7 +5,7 @@
 Checked against SLC9000 firmware 9.8.0.0R19. Firmware 9.7.0.2R1 or later is still supported; what needs 9.8.0.0 says so.
 
 ### Added
-- **`review_port_discovery`**: reviews a device port that serial discovery holds in Quarantine or Error, over SSH, since the API has no route for it. `accept` or `reject` a changed device, or `clear` a resolved quarantine or error. The tool answers only the question it was asked for: any other question is cancelled with `ACTION_MISMATCH`, so nothing changes. Requires `confirm=True` and `SLC_CLI_WRITE_ENABLED=true`.
+- **`review_port_discovery`**: reviews a device port that serial discovery holds in Quarantine or Error, over SSH, since the API has no route for it. `accept` or `reject` a changed device, or `clear` a resolved quarantine or error. The tool answers only the question it was asked for: any other question is cancelled with `ACTION_MISMATCH`, so nothing changes. Requires `confirm=True` and `SLC_CLI_WRITE_ENABLED=true`, and follows the CLI deny and permit lists.
 - **`get_tpm_status` and `run_tpm_check`** (SLC9000 firmware 9.8.0.0 or later): the security chip's health, degraded mode and encrypted configuration storage, and its read-only diagnostics. Secure erase and decommission are deliberately not tools.
 - `get_slc_ports`: `status_filter` keeps ports whose status contains a text, and `held_only` keeps ports in Quarantine or Error, which wait for `review_port_discovery`. The tool documents the serial discovery fields that firmware 9.8.0.0 adds to each port.
 - `factory_reset`: `managed_device_data` and `containers` also erase that data on firmware 9.8.0.0 or later. Both default to off, which keeps it.

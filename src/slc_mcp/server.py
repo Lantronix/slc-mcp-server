@@ -1234,6 +1234,10 @@ def review_port_discovery(
 
     command = f"set deviceport port {port} discovery review"
     try:
+        cli_policy.check_command(command)
+    except CLIPolicyViolation as exc:
+        return client._err(str(exc))
+    try:
         cli = _open_cli(device_id)
     except (CredentialError, ssh_cli.SSHCLIError) as exc:
         return client._err(str(exc), code="SSH_FAILED")
