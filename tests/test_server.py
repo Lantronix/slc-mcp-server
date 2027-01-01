@@ -1,4 +1,6 @@
 import json
+
+import pytest
 from unittest.mock import patch, MagicMock
 import slc_mcp.server as server
 
@@ -45,11 +47,196 @@ def test_save_config_requires_confirm():
     assert "confirm=True" in result["error"]
 
 
-def test_save_config_confirm_true_calls_device():
-    with patch.object(server, "_call_post", return_value={"ok": True, "data": {"code": "SUCCESS"}}) as mock_post:
+def test_save_config_without_records_explains_and_sends_nothing():
+    with patch.object(server, "_call_post") as mock_post:
         result = server.save_config("device-1", confirm=True)
     assert result["ok"] is True
-    mock_post.assert_called_once_with("device-1", "/config/save")
+    assert result["data"]["saved"] == 0
+    assert "as they are applied" in result["data"]["note"]
+    mock_post.assert_not_called()
+
+
+SITE_RECORD = {"name": "maintgen", "field": [{"name": "maintgen_sitetag", "value": "lab"}]}
+
+
+@pytest.fixture
+def cli_writes(monkeypatch):
+    monkeypatch.setenv("SLC_CLI_WRITE_ENABLED", "true")
+    for var in ("SLC_CLI_DENY_COMMANDS", "SLC_CLI_PERMIT_COMMANDS", "SLC_CLI_YOLO"):
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_save_config_needs_the_cli_write_flag(monkeypatch):
+    monkeypatch.delenv("SLC_CLI_WRITE_ENABLED", raising=False)
+    with patch.object(server, "_call_post") as mock_post:
+        result = server.save_config("device-1", [SITE_RECORD], confirm=True)
+    assert result["ok"] is False
+    assert "SLC_CLI_WRITE_ENABLED=true" in result["error"]
+    mock_post.assert_not_called()
+
+
+@pytest.mark.parametrize("var", ["SLC_CLI_DENY_COMMANDS", "SLC_CLI_PERMIT_COMMANDS"])
+def test_save_config_refuses_when_commands_are_limited(cli_writes, monkeypatch, var):
+    monkeypatch.setenv(var, "set localusers")
+    with patch.object(server, "_call_post") as mock_post:
+        result = server.save_config("device-1", [SITE_RECORD], confirm=True)
+    assert result["ok"] is False
+    assert var in result["error"]
+    mock_post.assert_not_called()
+
+
+def test_save_config_sends_names_and_values_only(cli_writes):
+    record = {
+        "name": "maintgen", "record_name": "Site",
+        "field": [{"name": "maintgen_sitetag", "value": "lab", "label": "Site Tag", "type": "string"},
+                  {"name": "maintgen_dcrow", "value": 3}],
+    }
+    with patch.object(server, "_call_post", return_value={"ok": True, "data": {"code": "SUCCESS"}}) as mock_post:
+        result = server.save_config("device-1", [record], confirm=True)
+    assert result["ok"] is True
+    mock_post.assert_called_once_with("device-1", "/config/save", {"config_record": [
+        {"name": "maintgen", "field": [{"name": "maintgen_sitetag", "value": "lab"},
+                                       {"name": "maintgen_dcrow", "value": "3"}]},
+    ]})
+
+
+@pytest.mark.parametrize("record, text", [
+    ({"name": "servldap", "field": [{"name": "ldap_password", "value": "<redacted>"}]}, "redacted"),
+    ({"name": "ALLGROUPS", "field": [{"name": "a", "value": "b"}]}, "valid config group name"),
+    ({"name": "maintgen", "field": [{"name": "a"}]}, "needs a name and a value"),
+    ({"name": "maintgen", "field": []}, "no fields"),
+])
+def test_save_config_refuses_unsafe_records(cli_writes, record, text):
+    with patch.object(server, "_call_post") as mock_post:
+        result = server.save_config("device-1", [record], confirm=True)
+    assert result["ok"] is False
+    assert text in result["error"]
+    mock_post.assert_not_called()
+
+
+def test_save_config_audit_names_fields_without_values(cli_writes, caplog):
+    record = {"name": "snmp", "field": [{"name": "snmp_rocommunity", "value": "s3cretvalue"}]}
+    with patch.object(server, "_call_post", return_value={"ok": True, "data": {}}):
+        with caplog.at_level("INFO", logger="slc_mcp.server"):
+            server.save_config("device-1", [record], confirm=True)
+    assert "snmp.snmp_rocommunity" in caplog.text
+    assert "s3cretvalue" not in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Ports: discovery state, filters
+# ---------------------------------------------------------------------------
+
+_PORTS = {"ok": True, "data": {"total_ports": 3, "ports": [
+    {"id": 1, "status": "Idle", "discovery_state": "Quarantine", "discovery_event": "Device changed"},
+    {"id": 2, "status": "Managed", "discovery_state": "Managed"},
+    {"id": 3, "status": "Idle", "discovery_state": "Error"},
+]}}
+
+
+def test_get_slc_ports_status_filter_reads_status_and_discovery_state():
+    ports = [
+        {"id": 1, "status": "Idle", "discovery_state": "Unidentified"},
+        {"id": 2, "status": "Direct to SSH", "discovery_state": "Identified"},
+        {"id": 3, "status": "Managed", "discovery_state": "Managed"},
+        {"id": 4, "status": "Idle"},
+    ]
+    answer = {"ok": True, "data": {"total_ports": 4, "ports": ports}}
+
+    def ids(**kwargs):
+        with patch("slc_mcp.server._call_get", return_value=answer) as mock_get:
+            result = server.get_slc_ports("device-1", **kwargs)
+        mock_get.assert_called_once_with("device-1", "/ports")
+        assert result["data"]["total_ports"] == len(result["data"]["ports"])
+        return [p["id"] for p in result["data"]["ports"]]
+
+    assert ids(status_filter="unidentified") == [1]
+    assert ids(status_filter="ssh") == [2]
+    assert ids(status_filter="Idle") == [1, 4]
+    assert ids(status_filter="Quarantine") == []
+
+
+def test_get_slc_ports_held_only():
+    with patch.object(server, "_call_get", return_value=_PORTS) as mock_get:
+        result = server.get_slc_ports("device-1", held_only=True)
+    mock_get.assert_called_once_with("device-1", "/ports")
+    assert result["data"]["total_ports"] == 2
+    assert [p["id"] for p in result["data"]["ports"]] == [1, 3]
+
+
+@pytest.mark.parametrize("kwargs", [{"held_only": True}, {"status_filter": "Idle"}])
+def test_get_slc_ports_never_reports_no_match_for_an_unreadable_list(kwargs):
+    with patch.object(server, "_call_get", return_value={"ok": True, "data": {"raw": "{bad"}}):
+        result = server.get_slc_ports("device-1", **kwargs)
+    assert result["ok"] is False
+    assert "couldn't be read" in result["error"]
+
+
+def _state_answer(*states):
+    ports = [{"id": i, "status": "Idle", "discovery_state": s} for i, s in enumerate(states, 1)]
+    return {"ok": True, "data": {"total_ports": len(ports), "ports": ports}}
+
+
+def test_get_slc_ports_retries_when_every_state_is_unknown():
+    answers = [_state_answer("Unknown", "Unknown"), _state_answer("Quarantine", "Unknown")]
+    with patch.object(server, "_call_get", side_effect=answers), patch.object(server.time, "sleep"):
+        result = server.get_slc_ports("device-1", held_only=True)
+    assert [p["id"] for p in result["data"]["ports"]] == [1]
+    assert result["data"]["unknown_state_ports"] == [2]
+
+
+def test_get_slc_ports_held_only_fails_when_states_stay_unknown():
+    with patch.object(server, "_call_get", return_value=_state_answer("Unknown", "Unknown")) as mock_get, \
+            patch.object(server.time, "sleep"):
+        result = server.get_slc_ports("device-1", held_only=True)
+    assert mock_get.call_count == 4
+    assert result["ok"] is False
+    assert "Try again" in result["error"]
+
+
+def test_get_slc_ports_held_only_on_firmware_without_discovery():
+    old = {"ok": True, "data": {"total_ports": 1, "ports": [{"id": 1, "status": "Idle"}]}}
+    with patch.object(server, "_call_get", return_value=old):
+        result = server.get_slc_ports("device-1", held_only=True)
+    assert result["ok"] is False
+    assert "9.8.0.0" in result["error"]
+
+
+# ---------------------------------------------------------------------------
+# TPM
+# ---------------------------------------------------------------------------
+
+def test_get_tpm_status_path():
+    with patch.object(server, "_call_get", return_value={"ok": True, "data": {"tpm": {}}}) as mock_get:
+        assert server.get_tpm_status("device-1")["ok"] is True
+    mock_get.assert_called_once_with("device-1", "/tpm/status")
+
+
+def test_run_tpm_check_sends_the_action():
+    with patch.object(server, "_call_post", return_value={"ok": True, "data": {}}) as mock_post:
+        server.run_tpm_check("device-1", " Health_Full ")
+    mock_post.assert_called_once_with("device-1", "/tpm/action", {"action": "health_full"})
+
+
+@pytest.mark.parametrize("check", ["zeroize", "decommission", "luks_migrate", "", "bogus"])
+def test_run_tpm_check_refuses_anything_but_diagnostics(check):
+    with patch.object(server, "_call_post") as mock_post:
+        assert server.run_tpm_check("device-1", check)["ok"] is False
+    mock_post.assert_not_called()
+
+
+def test_tpm_tools_name_the_firmware_they_need():
+    missing = {"ok": False, "error": "Not Found", "status_code": 404}
+    with patch.object(server, "_call_get", return_value=missing), \
+            patch.object(server, "_call_post", return_value=missing):
+        for result in (server.get_tpm_status("d"), server.run_tpm_check("d")):
+            assert result["ok"] is False
+            assert "9.8.0.0 or later" in result["error"]
+
+
+def test_no_tool_can_zeroize():
+    source = __import__("pathlib").Path(server.__file__).read_text()
+    assert "/system/zeroize" not in source
 
 
 def test_get_system_status_delegates():
@@ -81,7 +268,7 @@ def test_credential_error_returns_err():
 def test_tool_count():
     from pathlib import Path
     source = Path(server.__file__).read_text()
-    assert source.count("@read_tool\ndef ") + source.count("@write_tool\ndef ") == 41
+    assert source.count("@read_tool\ndef ") + source.count("@write_tool\ndef ") == 44
 
 
 # ---------------------------------------------------------------------------
@@ -103,7 +290,25 @@ def test_factory_reset_correct_string_passes_through():
     with patch.object(server, "_call_post", return_value={"ok": True, "data": {}}) as mock_post:
         result = server.factory_reset("device-1", confirm="FACTORY RESET")
     assert result["ok"] is True
-    mock_post.assert_called_once_with("device-1", "/config/factory_reset", {})
+    mock_post.assert_called_once_with(
+        "device-1", "/config/factory_reset", {}, timeout=server._RESET_TIMEOUT
+    )
+
+
+def test_factory_reset_sends_the_data_flags_only_when_asked():
+    with patch.object(server, "_call_post", return_value={"ok": True, "data": {}}) as mock_post:
+        server.factory_reset("device-1", confirm="FACTORY RESET", managed_device_data=True, containers=True)
+    mock_post.assert_called_once_with(
+        "device-1", "/config/factory_reset", {"managed_device_data": True, "containers": True},
+        timeout=server._RESET_TIMEOUT)
+
+
+def test_factory_reset_says_a_timeout_may_mean_it_started():
+    timed_out = {"ok": False, "error": "Connection timed out to 10.0.0.1"}
+    with patch.object(server, "_call_post", return_value=timed_out):
+        result = server.factory_reset("device-1", confirm="FACTORY RESET")
+    assert result["code"] == "NO_ANSWER"
+    assert "Don't send it again" in result["error"]
 
 
 def test_factory_reset_emits_audit_log(caplog):
@@ -206,14 +411,6 @@ def test_update_sysadmin_user_audit_never_logs_plaintext_password(caplog):
     assert "password_changed=True" in caplog.text
 
 
-def test_update_sysadmin_user_audit_never_logs_raw_dialback_number(caplog):
-    with patch.object(server, "_call_patch", return_value={"ok": True, "data": {}}):
-        with caplog.at_level("INFO", logger="slc_mcp.server"):
-            server.update_sysadmin_user("device-1", dialback_number="+15551234567", confirm=True)
-    assert "+15551234567" not in caplog.text
-    assert "dialback_number_changed=True" in caplog.text
-
-
 def test_apply_config_commands_rejects_embedded_newline_smuggling():
     # A single list element containing embedded newlines must not be able to smuggle
     # denied commands past check_command by normalizing to a read-only-looking string.
@@ -296,20 +493,16 @@ def test_update_sysadmin_user_requires_confirm():
     assert "confirm=True" in result["error"]
 
 
-def test_update_sysadmin_user_builds_body_from_non_none():
+def test_update_sysadmin_user_sends_new_password():
     with patch.object(server, "_call_patch", return_value={"ok": True, "data": {}}) as mock_patch:
-        server.update_sysadmin_user("device-1", allow_dialback=True, confirm=True)
-    mock_patch.assert_called_once_with("device-1", "/users/sysadmin", {"allow_dialback": True})
+        server.update_sysadmin_user("device-1", new_password="pw", confirm=True)
+    mock_patch.assert_called_once_with("device-1", "/users/sysadmin", {"new_password": "pw"})
 
 
-def test_update_sysadmin_user_excludes_none_fields():
-    with patch.object(server, "_call_patch", return_value={"ok": True, "data": {}}) as mock_patch:
-        server.update_sysadmin_user(
-            "device-1", new_password="pw", allow_dialback=None, dialback_number=None, confirm=True
-        )
-    args = mock_patch.call_args[0]
-    assert "allow_dialback" not in args[2]
-    assert args[2] == {"password": "pw"}
+def test_update_sysadmin_user_refuses_an_empty_password():
+    with patch.object(server, "_call_patch") as mock_patch:
+        assert server.update_sysadmin_user("device-1", new_password="", confirm=True)["ok"] is False
+    mock_patch.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -637,3 +830,173 @@ def test_firmware_update_audit_drops_url_secrets(caplog):
     assert "file=slc9update-9.7.0.2R1.tgz" in audit
     for secret in ("SECRETSIG", "pw", "user", "frag"):
         assert secret not in audit
+
+
+# ---------------------------------------------------------------------------
+# review_port_discovery (prompts copied from the device CLI)
+# ---------------------------------------------------------------------------
+
+_SWAP_Q = (
+    "Reviewing discovery state for port 3 (any extra parameters will be ignored)...\n"
+    "Quarantine Reason: device on port 3 changed to Cisco IOS.\n"
+    "Options are 'accept' the new device, 'reject' the new device, or 'cancel'.\n"
+    "Do you want to accept the new device detected on port 3? [accept] "
+)
+_ERROR_Q = (
+    "Reviewing discovery state for port 3 (any extra parameters will be ignored)...\n"
+    "Error Reason: Login failed.\n"
+    "This issue must be manually resolved before the error state can be cleared.\n"
+    "Has the issue been resolved so the error can be cleared? [yes] "
+)
+
+
+class _ReviewCli:
+    def __init__(self, first, question, answers):
+        self.first = first
+        self.question = question
+        self.answers = dict(answers)
+        self.sent = []
+        self.closed = False
+
+    def converse(self, command, *questions, timeout=None):
+        self.sent.append(command)
+        if self.question == "accept":
+            return self.first, questions[0]
+        if self.question == "yes":
+            return self.first, questions[1]
+        return self.first, None
+
+    def answer(self, text, timeout=None):
+        self.sent.append(text)
+        return self.answers[text]
+
+    def close(self):
+        self.closed = True
+
+
+def _review(monkeypatch, cli, **kw):
+    monkeypatch.setenv("SLC_CLI_WRITE_ENABLED", "true")
+    with patch.object(server, "_open_cli", return_value=cli):
+        return server.review_port_discovery("d1", confirm=True, **kw)
+
+
+def test_review_requires_confirm_and_write_enabled(monkeypatch):
+    assert server.review_port_discovery("d1", port=3, action="accept")["ok"] is False
+    monkeypatch.delenv("SLC_CLI_WRITE_ENABLED", raising=False)
+    result = server.review_port_discovery("d1", port=3, action="accept", confirm=True)
+    assert "SLC_CLI_WRITE_ENABLED" in result["error"]
+
+
+def test_review_validates_action_and_port(monkeypatch):
+    monkeypatch.setenv("SLC_CLI_WRITE_ENABLED", "true")
+    with patch.object(server, "_open_cli") as open_cli:
+        assert server.review_port_discovery("d1", port=3, action="approve", confirm=True)["ok"] is False
+        assert server.review_port_discovery("d1", port=0, action="accept", confirm=True)["ok"] is False
+        assert server.review_port_discovery("d1", port=True, action="accept", confirm=True)["ok"] is False
+    open_cli.assert_not_called()
+
+
+@pytest.mark.parametrize("var, value", [
+    ("SLC_CLI_DENY_COMMANDS", "set deviceport"),
+    ("SLC_CLI_PERMIT_COMMANDS", "set network"),
+])
+def test_review_follows_the_command_lists(cli_writes, monkeypatch, var, value):
+    monkeypatch.setenv(var, value)
+    with patch.object(server, "_open_cli") as open_cli:
+        result = server.review_port_discovery("d1", port=3, action="accept", confirm=True)
+    assert result["ok"] is False
+    assert var in result["error"]
+    open_cli.assert_not_called()
+
+
+def test_review_accepts_a_swapped_device(monkeypatch, caplog):
+    cli = _ReviewCli(_SWAP_Q, "accept", {
+        "a": "Accepting new device Cisco IOS on port 3...\nDevice Port 3 new device has been accepted.",
+    })
+    with caplog.at_level("INFO", logger="slc_mcp.server"):
+        result = _review(monkeypatch, cli, port=3, action="accept")
+    assert result["ok"] is True
+    assert result["data"]["review_required"] is True
+    assert cli.sent == ["set deviceport port 3 discovery review", "a"]
+    assert cli.closed
+    assert "AUDIT tool=review_port_discovery" in caplog.text
+
+
+def test_review_rejects_a_swapped_device(monkeypatch):
+    cli = _ReviewCli(_SWAP_Q, "accept", {
+        "r": "Rejecting new device Cisco IOS on port 3...\nDevice Port 3 new device has been rejected.",
+    })
+    result = _review(monkeypatch, cli, port=3, action="reject")
+    assert result["ok"] is True
+    assert cli.sent[-1] == "r"
+
+
+def test_review_clears_an_error(monkeypatch):
+    cli = _ReviewCli(_ERROR_Q, "yes", {
+        "yes": "Clearing error state on port 3...\nThe error on Device Port 3 has been cleared.",
+    })
+    result = _review(monkeypatch, cli, port=3, action="clear")
+    assert result["ok"] is True
+    assert cli.sent[-1] == "yes"
+
+
+def test_review_cancels_on_a_mismatched_action(monkeypatch):
+    cli = _ReviewCli(_SWAP_Q, "accept", {"c": "Cancelling discovery state review for port 3."})
+    result = _review(monkeypatch, cli, port=3, action="clear")
+    assert result["ok"] is False and result["code"] == "ACTION_MISMATCH"
+    assert cli.sent[-1] == "c"
+    cli = _ReviewCli(_ERROR_Q, "yes", {"no": "Cancelling discovery state review for port 3."})
+    result = _review(monkeypatch, cli, port=3, action="accept")
+    assert result["ok"] is False and result["code"] == "ACTION_MISMATCH"
+    assert cli.sent[-1] == "no"
+
+
+def test_review_not_required(monkeypatch):
+    out = ("Reviewing discovery state for port 2 (any extra parameters will be ignored)...\n"
+           "Discovery state for port 2 is not Quarantine or Error (no review required).")
+    result = _review(monkeypatch, _ReviewCli(out, None, {}), port=2, action="accept")
+    assert result["ok"] is True
+    assert result["data"]["review_required"] is False
+
+
+def test_review_cli_refusal_and_failed_action(monkeypatch):
+    result = _review(monkeypatch, _ReviewCli("Unknown parameter: 'discovery'", None, {}), port=2, action="accept")
+    assert result["code"] == "CLI_ERROR"
+    cli = _ReviewCli(_SWAP_Q, "accept", {"a": "Error: cannot set device replacement in NAF back end (NAF down)."})
+    result = _review(monkeypatch, cli, port=3, action="accept")
+    assert result["ok"] is False and result["code"] == "CLI_ERROR"
+    assert "NAF down" in result["error"]
+
+
+def test_get_firmware_update_status_reads_unquoted_log_lines():
+    raw = (
+        '{\n"status": "error",\n"message": [\nUpdate Start: 12/31/26 18:39,\n'
+        "Cannot download file 'fw.tgz',\nFirmware update failed.,\n]\n}\n"
+    )
+    with patch.object(server, "_call_get", return_value={"ok": True, "data": {"raw": raw}}):
+        result = server.get_firmware_update_status("device-1")
+    assert result["data"] == {
+        "status": "error",
+        "message": ["Update Start: 12/31/26 18:39", "Cannot download file 'fw.tgz'", "Firmware update failed."],
+    }
+
+
+def test_get_firmware_update_status_keeps_a_valid_answer():
+    answer = {"ok": True, "data": {"status": "none", "message": ["No firmware update in process."]}}
+    with patch.object(server, "_call_get", return_value=answer):
+        assert server.get_firmware_update_status("device-1") == answer
+
+
+def test_main_signs_out_when_the_server_stops():
+    from slc_mcp.session import DeviceSession, SessionManager
+
+    with patch("slc_mcp.session.get_provider"):
+        manager = SessionManager()
+    live, expired = DeviceSession("10.0.0.1", "a"), DeviceSession("10.0.0.2", "b", valid=False)
+    manager._sessions = {"one": live, "two": expired}
+    with patch.object(server, "_sessions", manager), patch.object(server, "_run", side_effect=SystemExit(2)), \
+            patch("slc_mcp.client.logout") as logout:
+        with pytest.raises(SystemExit):
+            server.main()
+    logout.assert_called_once_with(live)
+    assert manager._sessions == {}

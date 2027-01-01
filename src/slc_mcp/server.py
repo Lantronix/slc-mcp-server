@@ -6,7 +6,7 @@ import re
 import sys
 import time
 import weakref
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from dotenv import load_dotenv
 from fastmcp import FastMCP
@@ -217,12 +217,14 @@ def _call_get(device_id: str, path: str) -> dict:
     return result
 
 
-def _call_post(device_id: str, path: str, body: dict | None = None) -> dict:
+def _call_post(
+    device_id: str, path: str, body: dict | None = None, timeout: float | None = None
+) -> dict:
     try:
         session = _sessions.get_or_create(device_id)
     except CredentialError as exc:
         return client._err(str(exc))
-    result = client.post(session, path, body)
+    result = client.post(session, path, body, timeout) if timeout else client.post(session, path, body)
     if not result["ok"] and result.get("status_code") == 401:
         _sessions.invalidate(device_id)
     return result
@@ -491,9 +493,10 @@ def update_system_identity(
 def reboot_device(device_id: str, confirm: bool = False) -> dict:
     """Reboot the device. Requires confirm=True.
 
-    Returns 400 if a firmware update is in progress. The device can also refuse
-    with code NOT_ALLOWED while managed devices have critical work in progress or
-    scheduled soon. The device will be unreachable for approximately 60-90 seconds
+    Returns 400 if a firmware update is in progress. The account needs the Reboot &
+    Shutdown right (full administrator rights before firmware 9.8.0.0). The device can
+    also refuse with code NOT_ALLOWED while managed devices have critical work in
+    progress or scheduled soon. The device will be unreachable for approximately 60-90 seconds
     while it restarts.
     """
     if not confirm:
@@ -506,6 +509,47 @@ def reboot_device(device_id: str, confirm: bool = False) -> dict:
 def get_ztp_status(device_id: str) -> dict:
     """Get Zero Touch Provisioning status for an SLC device."""
     return _call_get(device_id, "/system/ztp")
+
+
+_NEEDS_9_8 = "{} needs SLC9000 firmware 9.8.0.0 or later; this device doesn't have it."
+
+# What POST /tpm/action accepts. Zeroize and decommission are deliberately not tools.
+TPM_CHECKS = ("info", "selftest", "selftest_full", "health", "health_full", "partstate", "config")
+
+
+@read_tool
+def get_tpm_status(device_id: str) -> dict:
+    """Get the state of the SLC's security chip (TPM) and its encrypted configuration storage.
+
+    Returns data.tpm: present, firmware, manufacturer, model, partition_state,
+    config_partition (Encrypted or Non-Encrypted), health_ok, health_message,
+    degraded_mode, degraded_reason and degraded_notice. In degraded mode the device
+    refuses firmware updates. Needs SLC9000 firmware 9.8.0.0 or later and an
+    administrator account.
+    """
+    result = _call_get(device_id, "/tpm/status")
+    if result.get("status_code") == 404:
+        return client._err(_NEEDS_9_8.format("get_tpm_status"), 404)
+    return result
+
+
+@read_tool
+def run_tpm_check(device_id: str, check: str = "health") -> dict:
+    """Run one diagnostic on the SLC's security chip (TPM) and return its output lines.
+
+    check: health (default) or health_full; selftest or selftest_full; info (chip
+    details); partstate (state of the encrypted storage); config (whether the
+    configuration is stored encrypted). None of them changes the configuration; the
+    device writes health and self-test runs to its audit log. Needs SLC9000 firmware
+    9.8.0.0 or later and an administrator account.
+    """
+    check = (check or "").strip().lower()
+    if check not in TPM_CHECKS:
+        return client._err(f"check must be one of: {', '.join(TPM_CHECKS)}.")
+    result = _call_post(device_id, "/tpm/action", {"action": check})
+    if result.get("status_code") == 404:
+        return client._err(_NEEDS_9_8.format("run_tpm_check"), 404)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -522,16 +566,99 @@ def get_network_interfaces(device_id: str) -> dict:
 # Ports & Connections
 # ---------------------------------------------------------------------------
 
+# Discovery states that hold a port until someone reviews it (review_port_discovery).
+HELD_PORT_STATES = ("Quarantine", "Error")
+_PORT_STATE_RETRIES = 3
+_PORT_STATE_RETRY_WAIT = 2.0
+
+
+def _port_list(result: dict) -> list | None:
+    """The ports in a /ports answer, or None when the answer has no port list."""
+    ports = (result.get("data") or {}).get("ports")
+    return ports if isinstance(ports, list) else None
+
+
 @read_tool
-def get_slc_ports(device_id: str) -> dict:
-    """Get all serial port configurations and status for an SLC device."""
-    return _call_get(device_id, "/ports")
+def get_slc_ports(
+    device_id: str,
+    status_filter: str | None = None,
+    held_only: bool = False,
+) -> dict:
+    """Get the serial device ports of an SLC and their status.
+
+    Each port carries its name, signal states, byte and error counters, status (such as
+    "Idle", "Direct to SSH" or "Managed") and the attached managed device (md_type,
+    md_name). From SLC9000 firmware 9.8.0.0 it also carries what serial discovery found:
+    cd, discovery_state (Disconnected, Identifying, Partially Identified, Identified,
+    Unidentified, Authenticating, Managed, Quarantine or Error; Unknown for a moment
+    between states, or when the SLC couldn't read the state; "User Driven" with
+    discovery off), discovery_event (why a port is in Authenticating, Quarantine or
+    Error), discovery_vendor, discovery_os, discovery_model, discovery_hostname,
+    discovery_conf_score and discovery_update_time. Unidentified is normal for servers,
+    PDUs and other devices that discovery doesn't classify. Empty values are the text
+    "null". The list holds only the ports the account may use.
+
+    status_filter: keep ports whose status or discovery_state contains this text, in
+        any letter case, for example "SSH", "Idle" or "Unidentified". An Unidentified or
+        Identified port has the status Idle, so its state is only in discovery_state.
+    held_only: keep only ports in Quarantine or Error, which wait for
+        review_port_discovery. Needs firmware 9.8.0.0 or later.
+
+    A filtered answer lists ports whose state is Unknown in unknown_state_ports: they may
+    match too, so ask again.
+    """
+    result = _call_get(device_id, "/ports")
+    if not result["ok"] or not (status_filter or held_only):
+        return result
+    unreadable = client._err(
+        "The device's port list couldn't be read, so the ports can't be filtered. "
+        "Call get_slc_ports without a filter to see the raw answer."
+    )
+    ports = _port_list(result)
+    # The SLC reports every state as Unknown when its discovery service doesn't answer it
+    # in time. A filtered answer would then say that no port matches.
+    for _ in range(_PORT_STATE_RETRIES):
+        if not ports or not all(p.get("discovery_state") == "Unknown" for p in ports):
+            break
+        time.sleep(_PORT_STATE_RETRY_WAIT)
+        result = _call_get(device_id, "/ports")
+        if not result["ok"]:
+            return result
+        ports = _port_list(result)
+    if ports is None:
+        return unreadable
+    unknown = [p.get("id") for p in ports if p.get("discovery_state") == "Unknown"]
+    if held_only:
+        if ports and not any("discovery_state" in p for p in ports):
+            return client._err(
+                "This SLC reports no discovery state for its ports. held_only needs SLC9000 "
+                "firmware 9.8.0.0 or later."
+            )
+        if unknown and len(unknown) == len(ports):
+            return client._err(
+                "The SLC couldn't read its discovery states just now (every port shows "
+                "Unknown), so held ports can't be listed. Try again in a few seconds."
+            )
+        ports = [p for p in ports if p.get("discovery_state") in HELD_PORT_STATES]
+    if status_filter:
+        # The device's own status_filter reads only the status, never the discovery state.
+        text = status_filter.strip().lower()
+        ports = [
+            p for p in ports
+            if text in str(p.get("status") or "").lower()
+            or text in str(p.get("discovery_state") or "").lower()
+        ]
+    data = {"total_ports": len(ports), "ports": ports}
+    if unknown:
+        data["unknown_state_ports"] = unknown
+    return client._ok(data)
 
 
 @read_tool
 def get_slc_port(device_id: str, port_id: str) -> dict:
     """Get status for a single serial port on an SLC device.
-    port_id: port number as a string, e.g. '1' or '16'."""
+    port_id: port number as a string, e.g. '1' or '16'. Returns the fields that
+    get_slc_ports describes."""
     return _call_get(device_id, f"/ports/{port_id}/status")
 
 
@@ -543,7 +670,13 @@ def get_connections(device_id: str) -> dict:
 
 @read_tool
 def get_managed_devices(device_id: str) -> dict:
-    """Get inventory of all managed devices connected to an SLC device."""
+    """Get the managed device records an SLC holds.
+
+    The list can include records of devices that are no longer attached. For what is
+    attached now, read get_slc_ports: discovery_state Managed, with md_name.
+    last_operation is a display name such as "Pull Running Config" or "Device Reboot"
+    from firmware 9.8.0.0 (earlier firmware returned names such as pull_config).
+    """
     return _call_get(device_id, "/managed_devices")
 
 
@@ -561,9 +694,13 @@ def get_managed_device(device_id: str, managed_device_id: str) -> dict:
 def get_cellular_status(device_id: str) -> dict:
     """Get cellular modem status for an SLC device.
 
-    Returns current modem state including: firmware_revision, ipv4_address,
-    ipv6_global, signal_strength, imei, iccid, model, serial_number,
-    roaming_status, uptime, state, band, apn.
+    Returns current modem state including: firmware_revision, signal_strength, imei,
+    iccid, model, serial_number, roaming_status, uptime, state, band, apn.
+
+    carrier_ipv4_address and carrier_ipv6_address (firmware 9.8.0.0 and later) are the
+    addresses the carrier assigned. ipv4_address, ipv4_mask, ipv6_global and
+    ipv6_static are the internal USB link between the SLC and an NTC modem, not the
+    address on the cellular network.
     """
     return _call_get(device_id, "/cellular/status")
 
@@ -580,8 +717,30 @@ def get_firmware_version(device_id: str) -> dict:
 
 @read_tool
 def get_firmware_update_status(device_id: str) -> dict:
-    """Get the status of an in-progress or completed firmware update."""
-    return _call_get(device_id, "/firmware/update_status")
+    """Get the status of an in-progress or completed firmware update.
+
+    Returns data.status (none, downloading, updating, completed or error)
+    and data.message, the lines of the update log so far.
+    """
+    result = _call_get(device_id, "/firmware/update_status")
+    data = result.get("data")
+    if result["ok"] and isinstance(data, dict) and isinstance(data.get("raw"), str):
+        return client._ok(_parse_update_status(data["raw"]))
+    return result
+
+
+def _parse_update_status(text: str) -> dict:
+    """An update status that isn't valid JSON. While an update runs, and after it until the
+    device restarts, SLC firmware puts the log lines in the message list without quotes."""
+    status = re.search(r'"status"\s*:\s*"([^"]*)"', text)
+    body = re.search(r'"message"\s*:\s*\[(.*)\]', text, re.DOTALL)
+    if not body:
+        return {"raw": text}
+    lines = [line.strip().rstrip(",").strip('"') for line in body.group(1).splitlines()]
+    return {
+        "status": status.group(1) if status else "unknown",
+        "message": [line for line in lines if line],
+    }
 
 
 @read_tool
@@ -678,14 +837,58 @@ def get_firmware_log(device_id: str) -> dict:
 # ---------------------------------------------------------------------------
 
 @write_tool
-def save_config(device_id: str, confirm: bool = False) -> dict:
-    """Save running configuration to non-volatile storage on an SLC device.
-    Set confirm=True to proceed. Requires explicit confirmation to prevent accidental writes."""
+def save_config(
+    device_id: str,
+    config_record: list[dict] | None = None,
+    confirm: bool = False,
+) -> dict:
+    """Write configuration records to the device. Requires confirm=True.
+
+    config_record: records in the form export_config_for_edit returns, each with a name
+    and a field list of name and value. Include only the records and fields you want to
+    change; other keys, such as labels and ranges, are dropped. Export a record, change
+    a value, and pass it here. A record that still holds a "<redacted>" value is
+    refused: leave that field out to keep the stored secret.
+
+    The device skips a record with an invalid value and saves the rest. It then answers
+    with an error (code VALIDATION_FAILED) that names each record it didn't save.
+
+    There is no separate save step on an SLC: it stores each change as it's applied,
+    apply_config_commands included. Without config_record there is nothing to write, and
+    the tool says so without contacting the device.
+
+    Writing records needs SLC_CLI_WRITE_ENABLED=true, like apply_config_commands. The
+    tool refuses when the server sets SLC_CLI_DENY_COMMANDS or SLC_CLI_PERMIT_COMMANDS:
+    those lists match commands and can't be checked against records.
+    """
     if not confirm:
         return client._err(
             "save_config writes to device storage. Call again with confirm=True to proceed."
         )
-    return _call_post(device_id, "/config/save")
+    if not config_record:
+        return client._ok({
+            "saved": 0,
+            "note": "Nothing to write. The SLC stores configuration changes as they are "
+                    "applied, so no separate save is needed. Pass config_record to change settings.",
+        })
+    guard = _check_cli_write("save_config")
+    if guard:
+        return guard
+    if cli_policy.command_lists_configured():
+        return client._err(
+            "save_config is off because this server limits CLI commands with "
+            "SLC_CLI_DENY_COMMANDS or SLC_CLI_PERMIT_COMMANDS, and configuration records "
+            "can't be checked against those lists. Use apply_config_commands."
+        )
+    try:
+        records = px.save_records(config_record)
+    except ValueError as exc:
+        return client._err(str(exc))
+    _audit(
+        "save_config", device_id,
+        fields=[f"{r['name']}.{f['name']}" for r in records for f in r["field"]],
+    )
+    return _call_post(device_id, "/config/save", {"config_record": records})
 
 
 @read_tool
@@ -717,7 +920,7 @@ def apply_config_commands(device_id: str, commands: list[str], confirm: bool = F
     The server's CLI policy applies first: write commands need
     SLC_CLI_WRITE_ENABLED=true, and the deny list always applies.
 
-    Example: apply_config_commands(device_id, ["set ntp server 10.0.0.1"])
+    Example: apply_config_commands(device_id, ["set network host slc-1"])
     """
     if not confirm:
         return {"ok": False, "error": "Set confirm=True to apply configuration commands."}
@@ -744,9 +947,10 @@ def apply_config_commands(device_id: str, commands: list[str], confirm: bool = F
 
 @write_tool
 def restore_config_baseline(device_id: str, confirm: bool = False) -> dict:
-    """Restore the device to its saved baseline configuration. Requires confirm=True.
+    """Restore the bootstrap configuration saved on the device, then reboot. Requires confirm=True.
 
-    Returns 404 if no baseline has been saved. Returns 500 if the restore operation fails.
+    The device reboots by itself after the restore, so it's unreachable for a minute or
+    two. Returns an error if the device has no bootstrap configuration to restore.
     """
     if not confirm:
         return {"ok": False, "error": "Set confirm=True to restore baseline configuration."}
@@ -777,7 +981,8 @@ def export_config_for_edit(device_id: str, groups: list[str] | None = None) -> d
     With no groups, returns an index of record names and labels (data.groups), which
     is small; pass the names you need in groups. groups=["ALLGROUPS"] returns every
     record, which runs to hundreds of kilobytes. Field values that look like
-    passwords, secrets or keys are redacted. Apply changes with apply_config_commands.
+    passwords, secrets or keys are redacted. Apply changes with save_config (records)
+    or apply_config_commands (CLI commands).
     """
     names = list(groups or [])
     bad = [g for g in names if not px.valid_group_name(g)]
@@ -792,17 +997,50 @@ def export_config_for_edit(device_id: str, groups: list[str] | None = None) -> d
     return client._ok({"config_record": px.redact_records(records)})
 
 
-@write_tool
-def factory_reset(device_id: str, confirm: str = "") -> dict:
-    """Reset device to factory defaults. Destructive and irreversible.
+# A factory reset took about 50 seconds to answer in tests, or restarted before it did.
+_RESET_TIMEOUT = 120
 
-    Pass confirm='FACTORY RESET' (exact string) to execute.
-    All configuration, logs, and saved baselines will be erased.
+
+@write_tool
+def factory_reset(
+    device_id: str,
+    confirm: str = "",
+    managed_device_data: bool = False,
+    containers: bool = False,
+) -> dict:
+    """Reset the device configuration to factory defaults and reboot. Irreversible.
+
+    Pass confirm='FACTORY RESET' (exact string) to execute. The sysadmin password goes
+    back to the one unique to the device, so make sure you know it, and the SSH host
+    keys and web certificate go back to the originals. The device keeps the same
+    address only if DHCP gives it the same one.
+
+    managed_device_data=True also erases managed devices and their data, and
+    containers=True also erases container data on the running boot bank. Both need
+    SLC9000 firmware 9.8.0.0 or later and default to False, which keeps that data. With
+    9.8.0.0 on both boot banks, erasing managed device data also erases some of it on
+    the other bank: save that bank's configuration first.
+
+    The device refuses while managed devices have critical work in progress or scheduled
+    soon.
     """
     if confirm != "FACTORY RESET":
         return {"ok": False, "error": "Pass confirm='FACTORY RESET' (exact string) to execute factory reset."}
-    _audit("factory_reset", device_id)
-    return _call_post(device_id, "/config/factory_reset", {})
+    body = {}
+    if managed_device_data:
+        body["managed_device_data"] = True
+    if containers:
+        body["containers"] = True
+    _audit("factory_reset", device_id, managed_device_data=managed_device_data, containers=containers)
+    result = _call_post(device_id, "/config/factory_reset", body, timeout=_RESET_TIMEOUT)
+    if not result["ok"] and "timed out" in str(result.get("error")):
+        return client._err(
+            "The device accepted the connection but didn't answer in time. The reset has "
+            "probably started: a device can restart before it answers. Don't send it again. "
+            "Wait two minutes, then sign in with the factory sysadmin password to check.",
+            code="NO_ANSWER",
+        )
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -816,35 +1054,20 @@ def get_sysadmin_user(device_id: str) -> dict:
 
 
 @write_tool
-def update_sysadmin_user(
-    device_id: str,
-    new_password: str | None = None,
-    allow_dialback: bool | None = None,
-    dialback_number: str | None = None,
-    confirm: bool = False,
-) -> dict:
-    """Update sysadmin account settings. Requires confirm=True.
+def update_sysadmin_user(device_id: str, new_password: str, confirm: bool = False) -> dict:
+    """Change the sysadmin password. Requires confirm=True.
 
-    Pass only the fields you want to change. allow_dialback is a boolean.
-    At least one of new_password, allow_dialback, or dialback_number must be provided.
+    The password is the only sysadmin attribute the API can change. The device applies
+    its own password rules, reuse included, and returns an error when it refuses one.
+    Update the credential provider afterwards: the server keeps using the old password
+    for new logins until then.
     """
     if not confirm:
-        return {"ok": False, "error": "Set confirm=True to update sysadmin account."}
-    body: dict = {}
-    if new_password is not None:
-        body["password"] = new_password
-    if allow_dialback is not None:
-        body["allow_dialback"] = allow_dialback
-    if dialback_number is not None:
-        body["dialback_number"] = dialback_number
-    _audit(
-        "update_sysadmin_user",
-        device_id,
-        password_changed=new_password is not None,
-        allow_dialback=allow_dialback,
-        dialback_number_changed=dialback_number is not None,
-    )
-    return _call_patch(device_id, "/users/sysadmin", body)
+        return {"ok": False, "error": "Set confirm=True to change the sysadmin password."}
+    if not new_password:
+        return client._err("new_password must not be empty.")
+    _audit("update_sysadmin_user", device_id, password_changed=True)
+    return _call_patch(device_id, "/users/sysadmin", {"new_password": new_password})
 
 
 # ---------------------------------------------------------------------------
@@ -1046,6 +1269,106 @@ def run_show_command(device_id: str, command: str) -> dict:
     except (ssh_cli.SSHCLIError, CLIPolicyViolation) as exc:
         return client._err(str(exc))
     return _cli_show(device_id, cmd)
+
+
+_REVIEW_ACCEPT_PROMPT = re.compile(r"\[accept\] ?$")
+_REVIEW_YES_PROMPT = re.compile(r"\[yes\] ?$")
+_REVIEW_ACTIONS = ("accept", "reject", "clear")
+
+
+@write_tool
+def review_port_discovery(
+    device_id: str,
+    port: int,
+    action: str,
+    confirm: bool = False,
+) -> dict:
+    """Review a device port held in Quarantine or Error by serial discovery. Requires
+    confirm=True and SLC_CLI_WRITE_ENABLED=true.
+
+    Runs the SLC's port discovery review over SSH (the API has no route for it) and
+    answers its prompt with the action you choose:
+      accept  the port is in Quarantine because the device on it changed: accept the
+              new device, so the port leaves Quarantine with it.
+      reject  the same case: reject the new device and keep the previous one. Unplug
+              the new device first: discovery restarts right away and signs in to
+              the device it finds on the port.
+      clear   the port is in Quarantine for another reason, or in Error: confirm the
+              issue was resolved, so the state is cleared.
+    If the device asks a different question than the action answers (for example
+    accept on a port in Error), the tool cancels the review and returns an error with
+    the device's reason, so nothing changes. A port that needs no review returns
+    review_required=false.
+
+    Check the port first: get_slc_port shows its discovery state and event, and
+    run_show_command("show deviceport devices") lists every port.
+    """
+    if not confirm:
+        return {"ok": False, "error": "Set confirm=True to review the port's discovery state."}
+    guard = _check_cli_write("review_port_discovery")
+    if guard:
+        return guard
+    action = (action or "").strip().lower()
+    if action not in _REVIEW_ACTIONS:
+        return client._err("action must be accept, reject or clear.")
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 96:
+        return client._err("port must be a device port number from 1 to 96.")
+
+    command = f"set deviceport port {port} discovery review"
+    try:
+        cli_policy.check_command(command)
+    except CLIPolicyViolation as exc:
+        return client._err(str(exc))
+    try:
+        cli = _open_cli(device_id)
+    except (CredentialError, ssh_cli.SSHCLIError) as exc:
+        return client._err(str(exc), code="SSH_FAILED")
+    try:
+        output, asked = cli.converse(command, _REVIEW_ACCEPT_PROMPT, _REVIEW_YES_PROMPT)
+        if asked is None:
+            error = ssh_cli.cli_error(output)
+            if error:
+                return client._err(f"The device CLI refused the review: {error}", code="CLI_ERROR")
+            return client._ok({
+                "port": port, "review_required": False, "output": output, "source": "ssh",
+            })
+        question = "accept" if asked is _REVIEW_ACCEPT_PROMPT else "yes"
+        _audit("review_port_discovery", device_id, port=port, action=action, question=question)
+        if question == "accept":
+            if action == "clear":
+                cancel = cli.answer("c")
+                return client._err(
+                    f"Port {port} is quarantined because the device on it changed, so it needs "
+                    "accept or reject, not clear. The review was cancelled; nothing changed.",
+                    code="ACTION_MISMATCH",
+                ) | {"output": output + "\n" + cancel}
+            final = cli.answer("a" if action == "accept" else "r")
+        else:
+            if action != "clear":
+                cancel = cli.answer("no")
+                return client._err(
+                    f"Port {port} isn't waiting on a changed device (the device asks whether the "
+                    f"issue was resolved), so it needs clear, not {action}. The review was "
+                    "cancelled; nothing changed.",
+                    code="ACTION_MISMATCH",
+                ) | {"output": output + "\n" + cancel}
+            final = cli.answer("yes")
+    except ssh_cli.SSHCLIError as exc:
+        return client._err(str(exc), code="SSH_FAILED")
+    finally:
+        cli.close()
+
+    transcript = output + "\n" + final
+    error = ssh_cli.cli_error(final)
+    if error or not re.search(r"has been (accepted|rejected|cleared)", final):
+        return client._err(
+            f"The review didn't complete: {error or final.strip() or 'no confirmation from the device'}",
+            code="CLI_ERROR",
+        ) | {"output": transcript}
+    return client._ok({
+        "port": port, "review_required": True, "action": action,
+        "output": transcript, "source": "ssh",
+    })
 
 
 @write_tool
@@ -1261,7 +1584,15 @@ def build_http_app(
 
 
 def main() -> None:
-    """Run the server on the transport MCP_TRANSPORT names (stdio by default)."""
+    """Run the server on the transport MCP_TRANSPORT names (stdio by default), then sign
+    out of the devices it used."""
+    try:
+        _run()
+    finally:
+        _sessions.close_all()
+
+
+def _run() -> None:
     global REMOTE_TRANSPORT
     from slc_mcp.remote_security import (
         RemoteConfigError,

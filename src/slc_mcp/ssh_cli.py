@@ -289,11 +289,20 @@ class SlcCli:
         out, _ = self._read_until(PROMPT_RE, timeout=timeout)
         return self._strip(out, command)
 
-    def converse(self, command: str, prompt: re.Pattern, timeout: float | None = None) -> tuple[str, bool]:
-        """Send a command and read until either `prompt` (returns True) or the CLI prompt (False)."""
+    def converse(self, command: str, *questions: re.Pattern, timeout: float | None = None) -> tuple[str, re.Pattern | None]:
+        """Send a command and read until one of `questions` or the CLI prompt.
+
+        Returns the output and the question pattern that matched, or None when the
+        command finished at the CLI prompt without asking anything.
+        """
         self.chan.send(command + "\n")
-        out, which = self._read_until(prompt, PROMPT_RE, timeout=timeout)
-        return self._strip(out, command), which is prompt
+        out, which = self._read_until(*questions, PROMPT_RE, timeout=timeout)
+        if which is PROMPT_RE:
+            return self._strip(out, command), None
+        lines = out.split("\n")
+        if lines and lines[0].strip().endswith(command.strip()):
+            lines = lines[1:]
+        return "\n".join(lines).strip("\n"), which
 
     def answer(self, text: str, timeout: float | None = None) -> str:
         self.chan.send(text + "\n")

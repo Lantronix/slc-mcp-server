@@ -27,6 +27,7 @@ from slc_mcp import cli_policy, write_policy
 from slc_mcp.cli_policy import CLIPolicyViolation
 
 EXPECTED_WRITE_TOOLS = {
+    "review_port_discovery",
     "configure_provider",
     "logout_device",
     "terminate_session",
@@ -67,6 +68,8 @@ EXPECTED_READ_TOOLS = {
     "export_config_commands",
     "export_config_for_edit",
     "get_sysadmin_user",
+    "get_tpm_status",
+    "run_tpm_check",
     "get_px_status",
     "get_px_settings",
     "test_px_connection",
@@ -153,7 +156,7 @@ def test_classification_is_complete():
 
 def test_default_tool_list_is_unchanged():
     names = [t.name for t in _run(server.mcp.list_tools())]
-    assert len(names) == 41
+    assert len(names) == 44
     assert set(names) == EXPECTED_READ_TOOLS | EXPECTED_WRITE_TOOLS
 
 
@@ -345,7 +348,7 @@ def test_read_only_start_registers_no_write_tool_and_refuses_by_name(tmp_path, p
     assert result["cli_write_enabled"] is False
 
 
-def test_default_start_in_fresh_interpreter_lists_all_41(tmp_path):
+def test_default_start_in_fresh_interpreter_lists_all_44(tmp_path):
     result = _probe(tmp_path)
     assert set(result["tools"]) == EXPECTED_READ_TOOLS | EXPECTED_WRITE_TOOLS
 

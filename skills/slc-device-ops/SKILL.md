@@ -64,7 +64,7 @@ claude mcp add slc \
 | `SLC_CREDENTIAL_PROVIDER` | `env` | `env`, `vault`, `aws`, `azure`, `percepxion`, `cyberark`, or `command` (table below) |
 | `*_FILE` forms | unset | Each username, password and TOTP secret variable also accepts `_FILE` (for example `SLC_PASSWORD_FILE`), reading the first line of that file. Setting both forms is an error. |
 | `SLC_KNOWN_DEVICE_IDS` | unset | env and command providers: comma-separated allowlist of device_ids; rejects unknown IDs before falling back to default credentials |
-| `SLC_CLI_WRITE_ENABLED` | `false` | Allow write commands via `apply_config_commands` and px client tools |
+| `SLC_CLI_WRITE_ENABLED` | `false` | Allow write commands via `apply_config_commands`, `save_config`, `review_port_discovery` and px client tools |
 | `SLC_CLI_MAX_LENGTH` | `512` | Maximum command length |
 | `SLC_CLI_DENY_COMMANDS` | built-in list | Additional comma-separated commands to block |
 | `SLC_CLI_PERMIT_COMMANDS` | unset | If set, only these command prefixes are permitted |
@@ -108,20 +108,22 @@ Both paths run commands on the SLC's own CLI, never interactively on managed dev
 2. `get_system_version(device_id)` and `get_system_identity(device_id)`: firmware, hostname, location. `update_system_identity(device_id, hostname=..., site_tag=..., rack_row=..., rack_cluster=..., rack=..., confirm=True)` changes any of those (confirm first); pass only what changes.
 3. `get_network_interfaces(device_id)` if connectivity is in question; `get_cellular_status(device_id)` for the cellular path (signal_strength, state, band, apn, imei).
 4. `get_ztp_status(device_id)` on freshly deployed devices.
+5. `get_tpm_status(device_id)` (SLC9000 firmware 9.8.0.0 or later): security chip health and whether the configuration is stored encrypted. `degraded_mode: true` means the device refuses firmware updates; report `degraded_reason` and `degraded_notice`. `run_tpm_check(device_id, check="health")` runs a fresh diagnostic.
 
 ### Port and Managed-Device Inspection
 
-1. `get_slc_ports(device_id)` for all serial ports; `get_slc_port(device_id, port_id="4")` for one (`port_id` is a string).
-2. `get_managed_devices(device_id)` for the inventory of what's cabled to those ports; `get_managed_device(device_id, managed_device_id)` for one.
+1. `get_slc_ports(device_id)` for all serial ports; `get_slc_port(device_id, port_id="4")` for one (`port_id` is a string). From SLC9000 firmware 9.8.0.0 each port shows what serial discovery found (`discovery_state`, `discovery_event`, vendor, OS, model, hostname). `Unidentified` is normal for servers and PDUs. `held_only=True` lists only ports waiting for a review.
+2. `get_managed_devices(device_id)` for the managed device records, which can include devices that are gone (a port with `discovery_state: Managed` has one attached now); `get_managed_device(device_id, managed_device_id)` for one.
 3. `get_connections(device_id)` for active connections.
 4. For CLI views the ports API doesn't expose, `run_show_command(device_id, command="show deviceport port 4")` reads them over SSH on any firmware. It takes one `show` command only; anything else is refused before it reaches the device.
+5. A port held in Quarantine (the device on it changed, or another quarantine reason) or Error waits for a review. Show the operator the port's state and event, ask which action they want, then `review_port_discovery(device_id, port, action="accept" | "reject" | "clear", confirm=True)`. `accept` and `reject` answer a changed device; `clear` confirms a resolved quarantine or error. An `ACTION_MISMATCH` error means the device asked something else: nothing changed, so read its reason and ask the operator again. Never accept a changed device without the operator's say-so.
 
 ### Config Backup, Change, Restore
 
 1. **Backup first:** `export_config_commands(device_id)` produces a replayable CLI command export; `export_config_for_edit(device_id)` lists the configuration records; pass `groups=[...]` (e.g. `["consoleflow"]`) for their fields, current values and valid ranges.
 2. Apply changes: `apply_config_commands(device_id, commands=[...], confirm=True)`, write commands need `SLC_CLI_WRITE_ENABLED=true` on the server and operator confirmation. Output comes back in the same call; check it, don't assume success.
-3. Persist: `save_config(device_id, confirm=True)` writes running config to non-volatile storage.
-4. Recover: `restore_config_baseline(device_id, confirm=True)` restores the saved baseline.
+3. There is no separate save step: the SLC stores each change as it's applied. `save_config(device_id, config_record=[...], confirm=True)` writes edited records from `export_config_for_edit`; send only the fields you change, and never send a `<redacted>` value back. Needs `SLC_CLI_WRITE_ENABLED=true`, and is refused when `SLC_CLI_DENY_COMMANDS` or `SLC_CLI_PERMIT_COMMANDS` is set, because those lists can't be checked against records.
+4. Recover: `restore_config_baseline(device_id, confirm=True)` restores the bootstrap configuration **and reboots the device**, so tell the operator before running it.
 
 ### Firmware Update
 

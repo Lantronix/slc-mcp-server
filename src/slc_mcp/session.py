@@ -34,6 +34,15 @@ class SessionManager:
     def clear_all(self) -> None:
         self._sessions.clear()
 
+    def close_all(self) -> None:
+        """Sign out of every device. An SLC allows 20 REST API sessions, and one that isn't
+        signed out counts until it times out."""
+        from slc_mcp import client
+        sessions, self._sessions = list(self._sessions.values()), {}
+        for session in sessions:
+            if session.valid:
+                client.logout(session)
+
     def set_provider(self, provider: CredentialProvider) -> None:
         self._provider = provider
-        self._sessions.clear()
+        self.close_all()

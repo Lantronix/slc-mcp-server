@@ -23,7 +23,8 @@ This server handles device-level operations against individual SLC9000 units. It
 
 - Python 3.11+
 - Network access to the SLC9000 device (direct IP or via jump host)
-- Device credentials with permissions appropriate for the operations requested. The SLC's built-in authentication and role system applies: read-only accounts can use read-only tools, and the server returns informative errors when credentials are invalid or lack the permissions needed for a given operation.
+- SLC9000 firmware 9.7.0.2R1 or later. Tools and options that need 9.8.0.0 say so
+- Device credentials with permissions appropriate for the operations requested. The SLC's built-in authentication and role system applies: read-only accounts can use read-only tools, and the server returns informative errors when credentials are invalid or lack the permissions needed for a given operation. Use a local SLC account: on firmware 9.8.0.0, the API refuses every request from an account that signs in through RADIUS with a 403 error
 
 ```bash
 pip install -e .
@@ -146,16 +147,16 @@ In read-only mode `apply_config_commands` isn't available, so CLI `show` command
 | Area | Read tools | Write tools |
 |---|---|---|
 | Auth & Sessions | `get_sessions`, `get_session` | `logout_device`, `terminate_session` |
-| System | `get_system_status`, `get_system_version`, `get_system_identity`, `get_ztp_status` | `update_system_identity`, `reboot_device` |
+| System | `get_system_status`, `get_system_version`, `get_system_identity`, `get_ztp_status`, `get_tpm_status`, `run_tpm_check` | `update_system_identity`, `reboot_device` |
 | Network | `get_network_interfaces` | |
-| Ports & Connections | `get_slc_ports`, `get_slc_port`, `get_connections`, `get_managed_devices`, `get_managed_device`, `get_cellular_status` | |
+| Ports & Connections | `get_slc_ports`, `get_slc_port`, `get_connections`, `get_managed_devices`, `get_managed_device`, `get_cellular_status` | `review_port_discovery` |
 | Firmware | `get_firmware_version`, `get_firmware_update_status`, `check_firmware_updates`, `get_firmware_bootbank`, `get_firmware_log` | `set_firmware_bootbank`, `firmware_update` |
 | Config Management | `export_config_commands`, `export_config_for_edit`, `run_show_command` | `save_config`, `apply_config_commands`, `restore_config_baseline`, `factory_reset` |
 | Users | `get_sysadmin_user` | `update_sysadmin_user` |
 | Percepxion Client | `get_px_status`, `get_px_settings`, `test_px_connection`, `check_px_enrollment` | `start_px_client`, `stop_px_client`, `restart_px_client` |
 | Admin | | `configure_provider` |
 
-26 read tools, 15 write tools. `export_config_for_edit`, `get_px_settings` and `get_px_status` use `POST` on the device API but only return data, so they're read tools.
+28 read tools, 16 write tools. `export_config_for_edit`, `get_px_settings` and `get_px_status` use `POST` on the device API but only return data, so they're read tools.
 
 ### SSH fallback for CLI-only status
 
@@ -167,7 +168,7 @@ The server enforces a CLI policy layer on top of the SLC device's own permission
 
 | Variable | Default | Description |
 |---|---|---|
-| `SLC_CLI_WRITE_ENABLED` | `false` | Allow write commands via `apply_config_commands` and px client tools |
+| `SLC_CLI_WRITE_ENABLED` | `false` | Allow write commands via `apply_config_commands`, `save_config`, `review_port_discovery` and px client tools |
 | `SLC_CLI_YOLO` | `false` | Disable all CLI policy filtering. Never use in production. |
 | `SLC_CLI_MAX_LENGTH` | `512` | Maximum command length in characters |
 | `SLC_CLI_DENY_COMMANDS` | built-in list | Comma-separated additional commands to block |
@@ -250,6 +251,8 @@ When both servers are configured: prefer `apply_config_commands` for a directly-
 | `get_system_identity(device_id)` | Hostname, device ID, serial number, site tag, rack location |
 | `update_system_identity(device_id, hostname, site_tag, rack_row, rack_cluster, rack, confirm=True)` | Update any of these fields; the tool reads the current identity and sends it back with the changes |
 | `get_ztp_status(device_id)` | Zero Touch Provisioning status |
+| `get_tpm_status(device_id)` | Security chip (TPM) health, degraded mode, and whether the configuration is stored encrypted. SLC9000 firmware 9.8.0.0 or later |
+| `run_tpm_check(device_id, check="health")` | One TPM diagnostic: `health`, `health_full`, `selftest`, `selftest_full`, `info`, `partstate` or `config`. SLC9000 firmware 9.8.0.0 or later |
 | `reboot_device(device_id, confirm=True)` | Reboot the device |
 
 ### Network
@@ -262,12 +265,18 @@ When both servers are configured: prefer `apply_config_commands` for a directly-
 
 | Tool | Description |
 |---|---|
-| `get_slc_ports(device_id)` | All serial port configurations and status |
+| `get_slc_ports(device_id, status_filter=None, held_only=False)` | All serial ports and their status, with serial discovery results from SLC9000 firmware 9.8.0.0. `held_only` keeps ports in Quarantine or Error |
 | `get_slc_port(device_id, port_id)` | Single port status (`port_id` is a string like `"1"`) |
 | `get_connections(device_id)` | All active connections |
-| `get_managed_devices(device_id)` | Inventory of managed devices |
+| `get_managed_devices(device_id)` | Managed device records, which can include devices no longer attached |
 | `get_managed_device(device_id, managed_device_id)` | Single managed device status |
-| `get_cellular_status(device_id)` | Cellular modem status (firmware_revision, signal_strength, imei, iccid, model, band, apn, state) |
+| `get_cellular_status(device_id)` | Cellular modem status (firmware_revision, signal_strength, imei, iccid, model, band, apn, state, and the carrier addresses from SLC9000 firmware 9.8.0.0) |
+
+### Port discovery review
+
+| Tool | Description |
+|---|---|
+| `review_port_discovery(device_id, port, action, confirm=True)` | Review a port that serial discovery holds in Quarantine or Error, over SSH (the API has no route for it). `action`: `accept` or `reject` a changed device, or `clear` a resolved issue. If the device asks a different question than the action answers, the review is cancelled and nothing changes (`ACTION_MISMATCH`). Requires `SLC_CLI_WRITE_ENABLED=true` |
 
 ### Firmware
 
@@ -285,20 +294,20 @@ When both servers are configured: prefer `apply_config_commands` for a directly-
 
 | Tool | Description |
 |---|---|
-| `save_config(device_id, confirm=True)` | Save running config to non-volatile storage |
+| `save_config(device_id, config_record, confirm=True)` | Write configuration records, in the form `export_config_for_edit` returns. The SLC stores changes as they're applied, so there's no separate save step. Needs `SLC_CLI_WRITE_ENABLED=true`, and is refused when `SLC_CLI_DENY_COMMANDS` or `SLC_CLI_PERMIT_COMMANDS` is set, because those lists can't be checked against records |
 | `export_config_commands(device_id)` | Export config as replayable CLI commands |
 | `run_show_command(device_id, command)` | Run one read-only `show` command on the device CLI over SSH and return its output (`data.output`). For status the API doesn't expose |
 | `apply_config_commands(device_id, commands, confirm=True)` | Apply CLI configuration commands in one batch and return their output. Write commands need `SLC_CLI_WRITE_ENABLED=true`. A batch the device rejects returns the lines outside its allowlist in `unsupported_commands` |
-| `restore_config_baseline(device_id, confirm=True)` | Restore saved baseline config |
+| `restore_config_baseline(device_id, confirm=True)` | Restore the bootstrap configuration saved on the device, then reboot it |
 | `export_config_for_edit(device_id, groups=None)` | Configuration records with current values, types and valid ranges. No `groups`: an index of record names. `groups=["consoleflow", ...]`: those records. `["ALLGROUPS"]`: everything (hundreds of KB). Secret-looking values are redacted |
-| `factory_reset(device_id, confirm="FACTORY RESET")` | Reset to factory defaults (irreversible) |
+| `factory_reset(device_id, confirm="FACTORY RESET", managed_device_data=False, containers=False)` | Reset the configuration to factory defaults and reboot (irreversible). The two flags also erase managed device and container data; they need SLC9000 firmware 9.8.0.0 or later |
 
 ### Users
 
 | Tool | Description |
 |---|---|
 | `get_sysadmin_user(device_id)` | Sysadmin account configuration |
-| `update_sysadmin_user(device_id, new_password, allow_dialback, dialback_number, confirm=True)` | Update sysadmin settings |
+| `update_sysadmin_user(device_id, new_password, confirm=True)` | Change the sysadmin password, the only sysadmin attribute the API can change |
 
 ### Percepxion Client
 
@@ -369,4 +378,4 @@ cd /path/to/slc-mcp-server
 python3 -m pytest tests/ -v
 ```
 
-The test suite covers all 41 tools (33 for the SLC 9000 REST API, 7 for the Percepxion client and 1 CLI read over SSH), including confirm guards, 2FA challenge flows, error body parsing, and new HTTP methods (PUT, DELETE, PATCH). No live device is required; tests use mocked HTTP responses.
+The test suite covers all 44 tools (35 for the SLC 9000 REST API, 7 for the Percepxion client and 2 CLI tools over SSH), including confirm guards, 2FA challenge flows, error body parsing, and new HTTP methods (PUT, DELETE, PATCH). No live device is required; tests use mocked HTTP responses.

@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+Checked against SLC9000 firmware 9.8.0.0R19. Firmware 9.7.0.2R1 or later is still supported; what needs 9.8.0.0 says so.
+
+### Added
+- **`review_port_discovery`**: reviews a device port that serial discovery holds in Quarantine or Error, over SSH, since the API has no route for it. `accept` or `reject` a changed device, or `clear` a resolved quarantine or error. The tool answers only the question it was asked for: any other question is cancelled with `ACTION_MISMATCH`, so nothing changes. Requires `confirm=True` and `SLC_CLI_WRITE_ENABLED=true`, and follows the CLI deny and permit lists.
+- **`get_tpm_status` and `run_tpm_check`** (SLC9000 firmware 9.8.0.0 or later): the security chip's health, degraded mode and encrypted configuration storage, and its read-only diagnostics. Secure erase and decommission are deliberately not tools.
+- `get_slc_ports`: `status_filter` keeps ports whose status or discovery state contains a text, and `held_only` keeps ports in Quarantine or Error, which wait for `review_port_discovery`. The tool documents the serial discovery fields that firmware 9.8.0.0 adds to each port.
+- `factory_reset`: `managed_device_data` and `containers` also erase that data on firmware 9.8.0.0 or later. Both default to off, which keeps it.
+
+### Fixed
+- `factory_reset` waits up to 2 minutes for the answer. The reset takes longer than the usual 30 seconds, so the tool reported a connection error while the device was resetting. If no answer comes, the error says the reset has probably started.
+- The server signs out of each device when it stops or changes credential provider. Before, every start left a REST API session open on the device, and logins fail once an SLC has 20 of them.
+- `get_firmware_update_status` returns the status and the log lines during and after an update. The device's answer isn't valid JSON then, and the tool returned it as raw text.
+- Firmware 9.8.0.0 puts a line break inside a text value of `GET /ports` when a port is in Quarantine, which makes the answer invalid JSON. The server now reads it, so `get_slc_ports` returns the ports on such a device instead of the raw text. When the device answers with every state Unknown, a filtered call asks again, then returns an error instead of an empty list.
+- **`save_config` failed on every call** with "Cannot find 'config_record' in json payload" (#19). It now writes the configuration records you pass, in the form `export_config_for_edit` returns, and refuses redacted values. Like `apply_config_commands`, it needs `SLC_CLI_WRITE_ENABLED=true`; it is refused when `SLC_CLI_DENY_COMMANDS` or `SLC_CLI_PERMIT_COMMANDS` is set, since records can't be checked against those lists. The SLC stores changes as they're applied, so there was never a separate save step: without records the tool says so instead of failing.
+- **`update_sysadmin_user` failed on every call.** It sent the password under a name the device doesn't accept. It now changes the password. The `allow_dialback` and `dialback_number` parameters are gone: the API can't change them.
+- `restore_config_baseline`: the documentation now says that the device reboots after the restore.
+- `get_cellular_status`: the documentation no longer presents `ipv4_address` as the carrier address. On an NTC modem it's the internal USB link; firmware 9.8.0.0 adds `carrier_ipv4_address` and `carrier_ipv6_address`.
+- `get_managed_devices`: the documentation says that the list can include devices no longer attached.
+
 ## [1.6.0] - 2026-12-12
 
 ### Added

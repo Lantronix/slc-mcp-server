@@ -230,7 +230,7 @@ def _send(
         parsed: object = {}
     else:
         try:
-            parsed = json.loads(text)
+            parsed = _parse_json(text)
         except ValueError:
             if status >= 400:
                 return _err(f"HTTP {status}", status)
@@ -318,6 +318,19 @@ def login(ip: str, username: str, password: str, totp_secret: str | None = None)
     return token
 
 
+def logout(session, timeout: float = 5) -> None:
+    """End the API session. Best effort: a device that doesn't answer is ignored."""
+    try:
+        requests.delete(
+            _url(session.ip, "/user/login"),
+            headers={"X-auth-token": session.token},
+            timeout=timeout,
+            verify=_VERIFY_SSL,
+        )
+    except requests.exceptions.RequestException:
+        pass
+
+
 def get(session, path: str) -> dict:
     try:
         r = requests.get(
@@ -347,11 +360,18 @@ def get(session, path: str) -> dict:
     return _ok(_json_or_raw(r))
 
 
+def _parse_json(text: str):
+    """Parse a device answer. strict=False accepts line breaks inside a text value: firmware
+    9.8.0.0 puts one in discovery_event for a port in Quarantine, which makes the whole
+    /ports answer invalid to a strict parser. Raises ValueError on anything else."""
+    return json.loads(text, strict=False)
+
+
 def _json_or_raw(response: requests.Response):
     """The parsed JSON body, or {"raw": text} when the device returned invalid JSON
     (some firmware does, for example /firmware/update_status after an update)."""
     try:
-        return response.json()
+        return _parse_json(response.text)
     except ValueError:
         return {"raw": response.text}
 
