@@ -761,7 +761,7 @@ def test_restart_px_client_reports_failed_enable(monkeypatch):
 # ---------------------------------------------------------------------------
 
 _IDENTITY = {"ok": True, "data": {
-    "hostname": "slc1", "device_id": "X" * 32, "serial_number": "0080A38CFF98",
+    "hostname": "slc1", "device_id": "X" * 32, "serial_number": "0080A3000001",
     "site_tag": "", "rack_row": "1", "rack_cluster": "2", "rack": "3",
 }}
 
