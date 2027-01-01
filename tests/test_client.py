@@ -465,3 +465,34 @@ def test_get_timeout():
         result = client.get(FakeSession(), "/system/status")
     assert result["ok"] is False
     assert "timed out" in result["error"]
+
+
+_HELD_PORTS_BODY = (
+    '{"total_ports": 2, "ports": [\n{"id": 1, "status": "Idle", "discovery_state": "Unidentified"},\n'
+    '{"id": 7, "status": "Idle", "discovery_state": "Quarantine", "discovery_event": '
+    '"Quarantine Reason: Repeated device authentication failures (3)\n"}]}'
+)
+
+
+@resp_lib.activate
+def test_get_accepts_a_line_break_inside_a_value():
+    resp_lib.add(resp_lib.GET, "https://10.0.0.1/api/v2/ports", body=_HELD_PORTS_BODY, status=200)
+    with patch.object(client, "_VERIFY_SSL", False):
+        result = client.get(FakeSession(), "/ports")
+    assert [p["id"] for p in result["data"]["ports"]] == [1, 7]
+
+
+def test_post_accepts_a_line_break_inside_a_value():
+    with patch.object(client, "_send_once", return_value=(200, _HELD_PORTS_BODY.encode())):
+        result = client.post(FakeSession(), "/x", {})
+    assert result["data"]["ports"][1]["discovery_state"] == "Quarantine"
+
+
+@resp_lib.activate
+def test_logout_ends_the_session_and_ignores_an_unreachable_device():
+    resp_lib.add(resp_lib.DELETE, "https://10.0.0.1/api/v2/user/login", json={"status": 200}, status=200)
+    with patch.object(client, "_VERIFY_SSL", False):
+        client.logout(FakeSession())
+        assert resp_lib.calls[0].request.headers["X-auth-token"] == FakeSession().token
+        resp_lib.reset()
+        client.logout(FakeSession())

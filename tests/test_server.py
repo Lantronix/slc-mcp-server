@@ -134,10 +134,26 @@ _PORTS = {"ok": True, "data": {"total_ports": 3, "ports": [
 ]}}
 
 
-def test_get_slc_ports_encodes_the_status_filter():
-    with patch.object(server, "_call_get", return_value=_PORTS) as mock_get:
-        server.get_slc_ports("device-1", status_filter="Direct to SSH&x=1")
-    mock_get.assert_called_once_with("device-1", "/ports?status_filter=Direct%20to%20SSH%26x%3D1")
+def test_get_slc_ports_status_filter_reads_status_and_discovery_state():
+    ports = [
+        {"id": 1, "status": "Idle", "discovery_state": "Unidentified"},
+        {"id": 2, "status": "Direct to SSH", "discovery_state": "Identified"},
+        {"id": 3, "status": "Managed", "discovery_state": "Managed"},
+        {"id": 4, "status": "Idle"},
+    ]
+    answer = {"ok": True, "data": {"total_ports": 4, "ports": ports}}
+
+    def ids(**kwargs):
+        with patch("slc_mcp.server._call_get", return_value=answer) as mock_get:
+            result = server.get_slc_ports("device-1", **kwargs)
+        mock_get.assert_called_once_with("device-1", "/ports")
+        assert result["data"]["total_ports"] == len(result["data"]["ports"])
+        return [p["id"] for p in result["data"]["ports"]]
+
+    assert ids(status_filter="unidentified") == [1]
+    assert ids(status_filter="ssh") == [2]
+    assert ids(status_filter="Idle") == [1, 4]
+    assert ids(status_filter="Quarantine") == []
 
 
 def test_get_slc_ports_held_only():
@@ -146,6 +162,36 @@ def test_get_slc_ports_held_only():
     mock_get.assert_called_once_with("device-1", "/ports")
     assert result["data"]["total_ports"] == 2
     assert [p["id"] for p in result["data"]["ports"]] == [1, 3]
+
+
+@pytest.mark.parametrize("kwargs", [{"held_only": True}, {"status_filter": "Idle"}])
+def test_get_slc_ports_never_reports_no_match_for_an_unreadable_list(kwargs):
+    with patch.object(server, "_call_get", return_value={"ok": True, "data": {"raw": "{bad"}}):
+        result = server.get_slc_ports("device-1", **kwargs)
+    assert result["ok"] is False
+    assert "couldn't be read" in result["error"]
+
+
+def _state_answer(*states):
+    ports = [{"id": i, "status": "Idle", "discovery_state": s} for i, s in enumerate(states, 1)]
+    return {"ok": True, "data": {"total_ports": len(ports), "ports": ports}}
+
+
+def test_get_slc_ports_retries_when_every_state_is_unknown():
+    answers = [_state_answer("Unknown", "Unknown"), _state_answer("Quarantine", "Unknown")]
+    with patch.object(server, "_call_get", side_effect=answers), patch.object(server.time, "sleep"):
+        result = server.get_slc_ports("device-1", held_only=True)
+    assert [p["id"] for p in result["data"]["ports"]] == [1]
+    assert result["data"]["unknown_state_ports"] == [2]
+
+
+def test_get_slc_ports_held_only_fails_when_states_stay_unknown():
+    with patch.object(server, "_call_get", return_value=_state_answer("Unknown", "Unknown")) as mock_get, \
+            patch.object(server.time, "sleep"):
+        result = server.get_slc_ports("device-1", held_only=True)
+    assert mock_get.call_count == 4
+    assert result["ok"] is False
+    assert "Try again" in result["error"]
 
 
 def test_get_slc_ports_held_only_on_firmware_without_discovery():
@@ -244,14 +290,25 @@ def test_factory_reset_correct_string_passes_through():
     with patch.object(server, "_call_post", return_value={"ok": True, "data": {}}) as mock_post:
         result = server.factory_reset("device-1", confirm="FACTORY RESET")
     assert result["ok"] is True
-    mock_post.assert_called_once_with("device-1", "/config/factory_reset", {})
+    mock_post.assert_called_once_with(
+        "device-1", "/config/factory_reset", {}, timeout=server._RESET_TIMEOUT
+    )
 
 
 def test_factory_reset_sends_the_data_flags_only_when_asked():
     with patch.object(server, "_call_post", return_value={"ok": True, "data": {}}) as mock_post:
         server.factory_reset("device-1", confirm="FACTORY RESET", managed_device_data=True, containers=True)
     mock_post.assert_called_once_with(
-        "device-1", "/config/factory_reset", {"managed_device_data": True, "containers": True})
+        "device-1", "/config/factory_reset", {"managed_device_data": True, "containers": True},
+        timeout=server._RESET_TIMEOUT)
+
+
+def test_factory_reset_says_a_timeout_may_mean_it_started():
+    timed_out = {"ok": False, "error": "Connection timed out to 10.0.0.1"}
+    with patch.object(server, "_call_post", return_value=timed_out):
+        result = server.factory_reset("device-1", confirm="FACTORY RESET")
+    assert result["code"] == "NO_ANSWER"
+    assert "Don't send it again" in result["error"]
 
 
 def test_factory_reset_emits_audit_log(caplog):
@@ -909,3 +966,37 @@ def test_review_cli_refusal_and_failed_action(monkeypatch):
     result = _review(monkeypatch, cli, port=3, action="accept")
     assert result["ok"] is False and result["code"] == "CLI_ERROR"
     assert "NAF down" in result["error"]
+
+
+def test_get_firmware_update_status_reads_unquoted_log_lines():
+    raw = (
+        '{\n"status": "error",\n"message": [\nUpdate Start: 12/31/26 18:39,\n'
+        "Cannot download file 'fw.tgz',\nFirmware update failed.,\n]\n}\n"
+    )
+    with patch.object(server, "_call_get", return_value={"ok": True, "data": {"raw": raw}}):
+        result = server.get_firmware_update_status("device-1")
+    assert result["data"] == {
+        "status": "error",
+        "message": ["Update Start: 12/31/26 18:39", "Cannot download file 'fw.tgz'", "Firmware update failed."],
+    }
+
+
+def test_get_firmware_update_status_keeps_a_valid_answer():
+    answer = {"ok": True, "data": {"status": "none", "message": ["No firmware update in process."]}}
+    with patch.object(server, "_call_get", return_value=answer):
+        assert server.get_firmware_update_status("device-1") == answer
+
+
+def test_main_signs_out_when_the_server_stops():
+    from slc_mcp.session import DeviceSession, SessionManager
+
+    with patch("slc_mcp.session.get_provider"):
+        manager = SessionManager()
+    live, expired = DeviceSession("10.0.0.1", "a"), DeviceSession("10.0.0.2", "b", valid=False)
+    manager._sessions = {"one": live, "two": expired}
+    with patch.object(server, "_sessions", manager), patch.object(server, "_run", side_effect=SystemExit(2)), \
+            patch("slc_mcp.client.logout") as logout:
+        with pytest.raises(SystemExit):
+            server.main()
+    logout.assert_called_once_with(live)
+    assert manager._sessions == {}

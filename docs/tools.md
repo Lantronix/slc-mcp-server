@@ -44,7 +44,7 @@ All tools return `{"ok": true, "data": {...}}` on success or `{"ok": false, "err
 
 | Tool | Description | API endpoint |
 |------|-------------|--------------|
-| `get_slc_ports` | Get all serial ports and their status. From SLC9000 firmware 9.8.0.0, each port also has its serial discovery state, event, vendor, OS, model, hostname and confidence score. `status_filter` keeps ports whose status contains a text (applied by the device from 9.8.0.0); `held_only` keeps ports in Quarantine or Error. | `GET /ports` |
+| `get_slc_ports` | Get all serial ports and their status. From SLC9000 firmware 9.8.0.0, each port also has its serial discovery state, event, vendor, OS, model, hostname and confidence score. `status_filter` keeps ports whose status or discovery state contains a text; `held_only` keeps ports in Quarantine or Error. | `GET /ports` |
 | `get_slc_port` | Get status for a single serial port. `port_id` is the port number as a string (e.g. `"1"`). | `GET /ports/{port_id}/status` |
 | `get_connections` | Get all active connections. | `GET /connections` |
 | `get_managed_devices` | Get the managed device records. The list can include devices no longer attached; `get_slc_ports` shows what is attached now. | `GET /managed_devices` |

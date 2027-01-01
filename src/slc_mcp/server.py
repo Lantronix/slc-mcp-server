@@ -217,12 +217,14 @@ def _call_get(device_id: str, path: str) -> dict:
     return result
 
 
-def _call_post(device_id: str, path: str, body: dict | None = None) -> dict:
+def _call_post(
+    device_id: str, path: str, body: dict | None = None, timeout: float | None = None
+) -> dict:
     try:
         session = _sessions.get_or_create(device_id)
     except CredentialError as exc:
         return client._err(str(exc))
-    result = client.post(session, path, body)
+    result = client.post(session, path, body, timeout) if timeout else client.post(session, path, body)
     if not result["ok"] and result.get("status_code") == 401:
         _sessions.invalidate(device_id)
     return result
@@ -566,6 +568,14 @@ def get_network_interfaces(device_id: str) -> dict:
 
 # Discovery states that hold a port until someone reviews it (review_port_discovery).
 HELD_PORT_STATES = ("Quarantine", "Error")
+_PORT_STATE_RETRIES = 3
+_PORT_STATE_RETRY_WAIT = 2.0
+
+
+def _port_list(result: dict) -> list | None:
+    """The ports in a /ports answer, or None when the answer has no port list."""
+    ports = (result.get("data") or {}).get("ports")
+    return ports if isinstance(ports, list) else None
 
 
 @read_tool
@@ -580,33 +590,68 @@ def get_slc_ports(
     "Idle", "Direct to SSH" or "Managed") and the attached managed device (md_type,
     md_name). From SLC9000 firmware 9.8.0.0 it also carries what serial discovery found:
     cd, discovery_state (Disconnected, Identifying, Partially Identified, Identified,
-    Unidentified, Authenticating, Managed, Quarantine or Error; "User Driven" with
+    Unidentified, Authenticating, Managed, Quarantine or Error; Unknown for a moment
+    between states, or when the SLC couldn't read the state; "User Driven" with
     discovery off), discovery_event (why a port is in Authenticating, Quarantine or
     Error), discovery_vendor, discovery_os, discovery_model, discovery_hostname,
     discovery_conf_score and discovery_update_time. Unidentified is normal for servers,
     PDUs and other devices that discovery doesn't classify. Empty values are the text
     "null". The list holds only the ports the account may use.
 
-    status_filter: keep ports whose status contains this text, for example "SSH" or
-        "Managed". The device applies it from firmware 9.8.0.0; earlier firmware
-        returns every port.
+    status_filter: keep ports whose status or discovery_state contains this text, in
+        any letter case, for example "SSH", "Idle" or "Unidentified". An Unidentified or
+        Identified port has the status Idle, so its state is only in discovery_state.
     held_only: keep only ports in Quarantine or Error, which wait for
         review_port_discovery. Needs firmware 9.8.0.0 or later.
+
+    A filtered answer lists ports whose state is Unknown in unknown_state_ports: they may
+    match too, so ask again.
     """
-    path = "/ports"
-    if status_filter:
-        path += f"?status_filter={quote(status_filter, safe='')}"
-    result = _call_get(device_id, path)
-    if not held_only or not result["ok"]:
+    result = _call_get(device_id, "/ports")
+    if not result["ok"] or not (status_filter or held_only):
         return result
-    ports = (result.get("data") or {}).get("ports") or []
-    if ports and not any("discovery_state" in p for p in ports):
-        return client._err(
-            "This SLC reports no discovery state for its ports. held_only needs SLC9000 "
-            "firmware 9.8.0.0 or later."
-        )
-    held = [p for p in ports if p.get("discovery_state") in HELD_PORT_STATES]
-    return client._ok({"total_ports": len(held), "ports": held})
+    unreadable = client._err(
+        "The device's port list couldn't be read, so the ports can't be filtered. "
+        "Call get_slc_ports without a filter to see the raw answer."
+    )
+    ports = _port_list(result)
+    # The SLC reports every state as Unknown when its discovery service doesn't answer it
+    # in time. A filtered answer would then say that no port matches.
+    for _ in range(_PORT_STATE_RETRIES):
+        if not ports or not all(p.get("discovery_state") == "Unknown" for p in ports):
+            break
+        time.sleep(_PORT_STATE_RETRY_WAIT)
+        result = _call_get(device_id, "/ports")
+        if not result["ok"]:
+            return result
+        ports = _port_list(result)
+    if ports is None:
+        return unreadable
+    unknown = [p.get("id") for p in ports if p.get("discovery_state") == "Unknown"]
+    if held_only:
+        if ports and not any("discovery_state" in p for p in ports):
+            return client._err(
+                "This SLC reports no discovery state for its ports. held_only needs SLC9000 "
+                "firmware 9.8.0.0 or later."
+            )
+        if unknown and len(unknown) == len(ports):
+            return client._err(
+                "The SLC couldn't read its discovery states just now (every port shows "
+                "Unknown), so held ports can't be listed. Try again in a few seconds."
+            )
+        ports = [p for p in ports if p.get("discovery_state") in HELD_PORT_STATES]
+    if status_filter:
+        # The device's own status_filter reads only the status, never the discovery state.
+        text = status_filter.strip().lower()
+        ports = [
+            p for p in ports
+            if text in str(p.get("status") or "").lower()
+            or text in str(p.get("discovery_state") or "").lower()
+        ]
+    data = {"total_ports": len(ports), "ports": ports}
+    if unknown:
+        data["unknown_state_ports"] = unknown
+    return client._ok(data)
 
 
 @read_tool
@@ -672,8 +717,30 @@ def get_firmware_version(device_id: str) -> dict:
 
 @read_tool
 def get_firmware_update_status(device_id: str) -> dict:
-    """Get the status of an in-progress or completed firmware update."""
-    return _call_get(device_id, "/firmware/update_status")
+    """Get the status of an in-progress or completed firmware update.
+
+    Returns data.status (none, downloading, updating, completed or error)
+    and data.message, the lines of the update log so far.
+    """
+    result = _call_get(device_id, "/firmware/update_status")
+    data = result.get("data")
+    if result["ok"] and isinstance(data, dict) and isinstance(data.get("raw"), str):
+        return client._ok(_parse_update_status(data["raw"]))
+    return result
+
+
+def _parse_update_status(text: str) -> dict:
+    """An update status that isn't valid JSON. While an update runs, and after it until the
+    device restarts, SLC firmware puts the log lines in the message list without quotes."""
+    status = re.search(r'"status"\s*:\s*"([^"]*)"', text)
+    body = re.search(r'"message"\s*:\s*\[(.*)\]', text, re.DOTALL)
+    if not body:
+        return {"raw": text}
+    lines = [line.strip().rstrip(",").strip('"') for line in body.group(1).splitlines()]
+    return {
+        "status": status.group(1) if status else "unknown",
+        "message": [line for line in lines if line],
+    }
 
 
 @read_tool
@@ -914,7 +981,8 @@ def export_config_for_edit(device_id: str, groups: list[str] | None = None) -> d
     With no groups, returns an index of record names and labels (data.groups), which
     is small; pass the names you need in groups. groups=["ALLGROUPS"] returns every
     record, which runs to hundreds of kilobytes. Field values that look like
-    passwords, secrets or keys are redacted. Apply changes with apply_config_commands.
+    passwords, secrets or keys are redacted. Apply changes with save_config (records)
+    or apply_config_commands (CLI commands).
     """
     names = list(groups or [])
     bad = [g for g in names if not px.valid_group_name(g)]
@@ -927,6 +995,10 @@ def export_config_for_edit(device_id: str, groups: list[str] | None = None) -> d
     if not names:
         return client._ok({"groups": px.group_index(records)})
     return client._ok({"config_record": px.redact_records(records)})
+
+
+# A factory reset took about 50 seconds to answer in tests, or restarted before it did.
+_RESET_TIMEOUT = 120
 
 
 @write_tool
@@ -960,7 +1032,15 @@ def factory_reset(
     if containers:
         body["containers"] = True
     _audit("factory_reset", device_id, managed_device_data=managed_device_data, containers=containers)
-    return _call_post(device_id, "/config/factory_reset", body)
+    result = _call_post(device_id, "/config/factory_reset", body, timeout=_RESET_TIMEOUT)
+    if not result["ok"] and "timed out" in str(result.get("error")):
+        return client._err(
+            "The device accepted the connection but didn't answer in time. The reset has "
+            "probably started: a device can restart before it answers. Don't send it again. "
+            "Wait two minutes, then sign in with the factory sysadmin password to check.",
+            code="NO_ANSWER",
+        )
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1502,7 +1582,15 @@ def build_http_app(
 
 
 def main() -> None:
-    """Run the server on the transport MCP_TRANSPORT names (stdio by default)."""
+    """Run the server on the transport MCP_TRANSPORT names (stdio by default), then sign
+    out of the devices it used."""
+    try:
+        _run()
+    finally:
+        _sessions.close_all()
+
+
+def _run() -> None:
     global REMOTE_TRANSPORT
     from slc_mcp.remote_security import (
         RemoteConfigError,
