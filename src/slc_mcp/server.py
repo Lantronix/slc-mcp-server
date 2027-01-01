@@ -1290,7 +1290,9 @@ def review_port_discovery(
     answers its prompt with the action you choose:
       accept  the port is in Quarantine because the device on it changed: accept the
               new device, so the port leaves Quarantine with it.
-      reject  the same case: reject the new device.
+      reject  the same case: reject the new device and keep the previous one. Unplug
+              the new device first: discovery restarts right away and signs in to
+              the device it finds on the port.
       clear   the port is in Quarantine for another reason, or in Error: confirm the
               issue was resolved, so the state is cleared.
     If the device asks a different question than the action answers (for example
