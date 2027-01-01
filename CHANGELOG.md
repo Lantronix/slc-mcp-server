@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.7.0] - 2027-01-01
+
 Checked against SLC9000 firmware 9.8.0.0R19. Firmware 9.7.0.2R1 or later is still supported; what needs 9.8.0.0 says so.
 
 ### Added
@@ -139,3 +141,6 @@ Checked against SLC9000 firmware 9.8.0.0R19. Firmware 9.7.0.2R1 or later is stil
 - Credential providers: env, percepxion, vault, aws
 - 2FA support: automatic TOTP challenge-response via `pyotp`
 - Integration test suite with mocked HTTP (no live device required)
+
+[Unreleased]: https://github.com/Lantronix/slc-mcp-server/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/Lantronix/slc-mcp-server/compare/v1.6.0...v1.7.0
